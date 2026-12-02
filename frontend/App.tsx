@@ -2812,18 +2812,6 @@ export default function App() {
                 )}
               </div>
             )}
-
-            <button
-              type="button"
-              onClick={() => {
-                setTempRoomCode(null);
-                setIsTempDropOpen(true);
-                window.history.pushState(null, '', '/drop');
-              }}
-              className="mt-1 text-xs font-medium text-[var(--sub)] hover:text-[var(--tx)] hover:underline"
-            >
-              Open Temp Drop Area (No sign-in required)
-            </button>
           </div>
         </div>
       </div>
@@ -3199,7 +3187,7 @@ export default function App() {
 
           <button
             type="button"
-            title="Temp Drop Area"
+            title="Temp Spaces"
             onClick={() => {
               setIsSettingsOpen(false);
               setIsAdminPanelOpen(false);
@@ -3339,7 +3327,7 @@ export default function App() {
                 <Cloud size={16} fill="currentColor" />
               </span>
               <span className="text-sm font-semibold text-[var(--tx)]">
-                {isAdminPanelOpen ? 'Admin' : isSettingsOpen ? 'Settings' : isTempDropOpen ? 'Temp Drop' : 'Transfers'}
+                {isAdminPanelOpen ? 'Admin' : isSettingsOpen ? 'Settings' : isTempDropOpen ? 'Temp Spaces' : 'Transfers'}
               </span>
             </div>
           )}

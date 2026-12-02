@@ -3250,26 +3250,33 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     assert.equal(Object.prototype.hasOwnProperty.call(copiedDocs[0], 'shareId'), false, 'Copied encrypted doc must omit shareId');
   });
 
-  // ── 66. Temp Drop Area: no-auth creation/upload/download/range/ZIP, passcode, upload_only, save-to-drive & expiry sweep ──
-  await t.test('66. Temp Drop Area allows no-auth upload/access, enforces passcode & upload_only, supports save-to-drive, and sweeps expired rooms', async () => {
-    // 1. Anonymous user creates a Temp Room without auth
+  // ── 66. Temp Spaces: auth-only creation & management, guest link upload/download/range/ZIP, passcode, upload_only, save-to-drive & expiry sweep ──
+  await t.test('66. Temp Spaces require auth to create/manage, allow guest upload/access via link, enforce passcode & upload_only, support save-to-drive, and sweep expired rooms', async () => {
+    // 1. Anonymous user CANNOT create a Temp Space (401 Unauthorized)
     const createAnonRes = await fetch(`${baseUrl}/api/temp-rooms`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: 'Unauthorized Drop Room', ttlHours: 12 }),
+    });
+    assert.equal(createAnonRes.status, 401);
+
+    // Authenticated user creates a Temp Space
+    const createAuthRes = await apiFetch('/api/temp-rooms', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ title: 'Public Drop Room', note: 'Drop files here', ttlHours: 12 }),
     });
-    assert.equal(createAnonRes.status, 201);
-    const createdAnon: any = await createAnonRes.json();
-    assert.ok(createdAnon.room?.roomCode);
-    assert.ok(createdAnon.creatorToken);
-    const anonCode = createdAnon.room.roomCode;
+    assert.equal(createAuthRes.status, 201);
+    const createdSpace: any = await createAuthRes.json();
+    assert.ok(createdSpace.room?.roomCode);
+    const spaceCode = createdSpace.room.roomCode;
 
-    // 2. Anonymous visitor uploads a file with zero auth
+    // 2. Invited visitor with the link uploads a file without login
     const payloadBuf = Buffer.from('Hello Cloudyte Temp Drop 0123456789', 'utf8');
     const fd = new FormData();
     fd.append('file', new Blob([payloadBuf], { type: 'text/html' }), '../evil<script>.html');
     fd.append('uploadedByLabel', 'VisitorAli');
-    const upRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/upload`, {
+    const upRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/upload`, {
       method: 'POST',
       body: fd,
     });
@@ -3279,79 +3286,74 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     assert.equal(upJson.file.uploadedByLabel, 'VisitorAli');
     assert.ok(!upJson.file.name.includes('..'));
 
-    // 3. Another anonymous visitor lists and downloads full + Range + ZIP with safe CSP/attachment headers
-    const roomGetRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`);
+    // 3. Another visitor lists and downloads full + Range + ZIP with safe CSP/attachment headers
+    const roomGetRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}`);
     assert.equal(roomGetRes.status, 200);
     const roomGetJson: any = await roomGetRes.json();
     assert.equal(roomGetJson.files.length, 1);
     assert.equal(roomGetJson.room.isOwner, false);
 
-    const dlRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/files/${upJson.file.id}/download`);
+    const dlRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/files/${upJson.file.id}/download`);
     assert.equal(dlRes.status, 200);
     assert.match(String(dlRes.headers.get('content-disposition') || ''), /^attachment;/);
     assert.match(String(dlRes.headers.get('content-security-policy') || ''), /sandbox/);
     assert.deepEqual(Buffer.from(await dlRes.arrayBuffer()), payloadBuf);
 
-    const rangeRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/files/${upJson.file.id}/download`, {
+    const rangeRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/files/${upJson.file.id}/download`, {
       headers: { Range: 'bytes=0-4' },
     });
     assert.equal(rangeRes.status, 206);
     assert.equal(Buffer.from(await rangeRes.arrayBuffer()).toString('utf8'), 'Hello');
 
-    const zipRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/zip`);
+    const zipRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/zip`);
     assert.equal(zipRes.status, 200);
     const zipBytes = Buffer.from(await zipRes.arrayBuffer());
     assert.equal(zipBytes.subarray(0, 2).toString('utf8'), 'PK');
 
-    // 4. Random visitor cannot delete room (403), while creator with X-Temp-Creator-Token can switch to upload_only
-    const badDelRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`, { method: 'DELETE' });
-    assert.equal(badDelRes.status, 403);
+    // 4. Unauthenticated visitor cannot delete/modify room (401); another user gets 403; owner can switch to upload_only
+    const badDelRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}`, { method: 'DELETE' });
+    assert.equal(badDelRes.status, 401);
 
-    const patchModeRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`, {
+    const patchModeRes = await apiFetch(`/api/temp-rooms/${spaceCode}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', 'X-Temp-Creator-Token': createdAnon.creatorToken },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accessMode: 'upload_only' }),
     });
     assert.equal(patchModeRes.status, 200);
 
-    const visitorAfterMode = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`);
+    const visitorAfterMode = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}`);
     assert.equal(visitorAfterMode.status, 200);
     const visitorAfterJson: any = await visitorAfterMode.json();
     assert.equal(visitorAfterJson.filesHidden, true);
     assert.equal(visitorAfterJson.files.length, 0);
 
-    const visitorDlBlocked = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/files/${upJson.file.id}/download`);
+    const visitorDlBlocked = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/files/${upJson.file.id}/download`);
     assert.equal(visitorDlBlocked.status, 403);
 
     // 5. Optional passcode protection blocks unauthorized access and unlocks with X-Temp-Passcode
-    const passPatchRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`, {
+    const passPatchRes = await apiFetch(`/api/temp-rooms/${spaceCode}`, {
       method: 'PATCH',
-      headers: { 'Content-Type': 'application/json', 'X-Temp-Creator-Token': createdAnon.creatorToken },
+      headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ accessMode: 'both', passcode: 'drop999' }),
     });
     assert.equal(passPatchRes.status, 200);
 
-    const lockedRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`);
+    const lockedRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}`);
     assert.equal(lockedRes.status, 403);
 
-    // Query-string ?passcode= and ?creatorToken= are rejected (no secrets in URLs)
-    const queryPassRejected = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}?passcode=drop999`);
+    // Query-string ?passcode= is rejected (no secrets in URLs)
+    const queryPassRejected = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}?passcode=drop999`);
     assert.equal(queryPassRejected.status, 403);
-    const queryOwnerRejected = await fetch(
-      `${baseUrl}/api/temp-rooms/${anonCode}?creatorToken=${encodeURIComponent(createdAnon.creatorToken)}`,
-      { method: 'DELETE' }
-    );
-    assert.equal(queryOwnerRejected.status, 403);
 
-    const unlockedRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`, {
+    const unlockedRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}`, {
       headers: { 'X-Temp-Passcode': 'drop999' },
     });
     assert.equal(unlockedRes.status, 200);
     const tempPassCookie = (unlockedRes.headers.get('set-cookie') || '').split(';')[0];
-    assert.ok(tempPassCookie.includes(`cloudyte_td_pin_${anonCode}=`));
+    assert.ok(tempPassCookie.includes(`cloudyte_td_pin_${spaceCode}=`));
 
     // Signed HttpOnly passcode cookie authorizes file download without passing header or query param
-    const cookieDlRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/files/${upJson.file.id}/download`, {
+    const cookieDlRes = await fetch(`${baseUrl}/api/temp-rooms/${spaceCode}/files/${upJson.file.id}/download`, {
       headers: { Cookie: tempPassCookie },
     });
     assert.equal(cookieDlRes.status, 200);

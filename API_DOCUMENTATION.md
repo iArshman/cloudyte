@@ -1123,7 +1123,7 @@ Queries structured security and operational audit records persisted in `audit_lo
 | **Batch Backups** | `/api/backups/batch` | POST | Bearer / Cookie | Background batch backup, `/:jobId/verify`, and conflict-safe `/:jobId/restore` |
 | **Share Links** | `/api/share` & `/api/shares` | POST / GET / DELETE | Bearer / Cookie | 128-bit 7-point validated shares with `expiresInHours`, `maxDownloads`, `pin`, and revocation |
 | **Public Download**| `/api/public/download/:shareId`| GET / HEAD | None | 7-point validated direct download with atomic `maxDownloads`, `HEAD`, `Content-Length`, & `Range` resume |
-| **Temp Drop Rooms** | `/api/temp-rooms` | POST / GET / PATCH / DELETE | Optional | No-auth temporary drop rooms (temp disk or owner-bound Drive) with optional passcode & ZIP download |
+| **Temp Spaces** | `/api/temp-rooms` | POST / GET / PATCH / DELETE | Auth (Create/Manage) / Link (Visit) | Authenticated user/admin temporary spaces (temp disk or bound Drive) shareable by link with optional passcode & ZIP download |
 | **AI Bridge / MCP** | `/mcp` & `/api/openapi.json` | POST / GET | Bearer (PAT) | Streamable HTTP MCP server (max 20-item JSON-RPC batch) & OpenAPI 3.1 spec |
 | **CLI Download** | `/api/cli/download` | GET | None | Downloads zero-dependency `cloudyte.mjs` terminal CLI (HTTPS enforced on remote hosts) |
 | **Put Key Backup** | `/api/accounts/:id/encryption/key-backup` | PUT | Bearer / Cookie | Store opaque PBKDF2-wrapped encryption key backup |
@@ -1313,14 +1313,17 @@ Configure `TELEGRAM_WORKER_BOT_TOKENS` (comma-, semicolon-, or newline-separated
 
 ## 13. Temp Drop Area, AI Bridge (MCP / OpenAPI) & Terminal CLI
 
-### 13.1 Temp Drop Rooms (`/api/temp-rooms/*`)
-No-auth temporary file drop rooms supporting either server temp-disk storage or owner-authenticated bound Drive storage (`storageMode: "temp_disk" | "drive"`).
-- **Create Room:** `POST /api/temp-rooms` (anonymous creation capped at **10 active rooms per IP**; binding a Drive requires user auth).
-- **Inspect / Manage Room:** `GET /api/temp-rooms/:roomCode`, `PATCH /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode` (pass `X-Temp-Creator-Token` header, signed `HttpOnly` room-owner cookie issued on creation, or owner session; query-string secrets are rejected).
-- **Passcode Protection:** Pass `X-Temp-Passcode: <passcode>` header on protected rooms (query-string `?passcode=` is rejected). Successful unlock sets an HMAC-signed `HttpOnly` cookie for subsequent downloads. Passcodes are hashed with async `scrypt` and enforce a **10-minute lockout after 8 failed attempts** per room/IP (`429 RATE_LIMITED`).
-- **Upload / Download / ZIP / Save-to-Drive:**
-  - `POST /api/temp-rooms/:roomCode/upload` — Atomically enforces per-room file count and byte quotas (`findOneAndUpdate` with rollback on provider failure).
-  - `GET /api/temp-rooms/:roomCode/files/:fileId/download` — Supports HTTP `Range` and forces `attachment` + sandbox CSP.
+### 13.1 Temp Spaces (`/api/temp-rooms/*`)
+Expiring temporary share & collect spaces supporting either server temp-disk storage or owner-bound Drive storage (`storageMode: "temp_disk" | "drive"`).
+- **Create & Manage Spaces (Auth Required):**
+  - `POST /api/temp-rooms` — Authenticated users & admins only (`requireAuth`; non-admin users capped at **50 active spaces**). Unauthenticated callers receive `401`.
+  - `GET /api/temp-rooms` — Lists the authenticated user's active Temp Spaces.
+  - `PATCH /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode/files/:fileId` — Authenticated room owner or admin only (`401` if unauthenticated, `403` for non-owners).
+- **Visit & Use Shared Link (Optional Auth):**
+  - `GET /api/temp-rooms/:roomCode` — Opens a shared Temp Space link (respects `upload_only` file hiding and optional passcode).
+  - **Passcode Protection:** Pass `X-Temp-Passcode: <passcode>` header on protected spaces (query-string `?passcode=` is rejected). Successful unlock sets an HMAC-signed `HttpOnly` cookie for subsequent downloads. Passcodes are hashed with async `scrypt` and enforce a **10-minute lockout after 8 failed attempts** per space/IP (`429 RATE_LIMITED`).
+  - `POST /api/temp-rooms/:roomCode/upload` — Atomically enforces per-space file count and byte quotas (`findOneAndUpdate` with rollback on provider failure).
+  - `GET /api/temp-rooms/:roomCode/files/:fileId/download` — Supports `?preview=1` (safe media/PDF inline sandbox), HTTP `Range`, and forces `attachment` + sandbox CSP on downloads.
   - `GET /api/temp-rooms/:roomCode/zip` — Streams a ZIP archive bounded by per-user/IP download concurrency slots.
   - `POST /api/temp-rooms/:roomCode/files/:fileId/save-to-drive` — Authenticated users can copy any temp-disk file into their own linked drive (checks `MIN_TEMP_FREE_BYTES` headroom).
 

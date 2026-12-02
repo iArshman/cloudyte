@@ -376,12 +376,12 @@ async function cmdTemp(positionals, flags) {
 
   if (sub === 'create') {
     const useDrive = Boolean(flags.drive);
-    const { baseUrl, token } = resolveContext(flags, { requireAuth: useDrive });
+    const { baseUrl, token } = resolveContext(flags, { requireAuth: true });
     const data = await apiJson(baseUrl, '/api/temp-rooms', {
       method: 'POST',
-      token: useDrive || flags.token ? token : '',
+      token,
       body: {
-        title: flags.title ? String(flags.title) : 'CLI Temp Drop',
+        title: flags.title ? String(flags.title) : 'CLI Temp Space',
         ttlHours: flags.ttl ? Number(flags.ttl) : 24,
         accessMode: flags.mode ? String(flags.mode) : 'both',
         ...(flags.passcode ? { passcode: String(flags.passcode) } : {}),
@@ -395,7 +395,6 @@ async function cmdTemp(positionals, flags) {
     console.log(`Room Code : ${data.room?.roomCode}`);
     console.log(`Share URL : ${data.shareUrl}`);
     console.log(`Storage   : ${data.room?.storageMode === 'drive' ? `Drive (${data.room.targetAccountName})` : 'Server Temp Storage'}`);
-    console.log(`Creator Token (save to delete/edit): ${data.creatorToken}`);
     return;
   }
 

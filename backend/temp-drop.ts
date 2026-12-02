@@ -271,18 +271,21 @@ function isRequestRoomOwner(req: any, room: any): boolean {
   if (req.userId && room.ownerUserId && String(req.userId) === String(room.ownerUserId)) {
     return true;
   }
-  const roomCode = String(room.roomCode || '');
-  if (roomCode && room.creatorTokenHash) {
-    const ownerCookie = getCookieValue(req, getTempOwnerCookieName(roomCode));
-    if (verifySignedScopedToken(ownerCookie, 'temp_owner', roomCode, String(room.creatorTokenHash))) {
-      return true;
+  // Legacy fallback only for pre-auth rooms without an ownerUserId
+  if (!room.ownerUserId) {
+    const roomCode = String(room.roomCode || '');
+    if (roomCode && room.creatorTokenHash) {
+      const ownerCookie = getCookieValue(req, getTempOwnerCookieName(roomCode));
+      if (verifySignedScopedToken(ownerCookie, 'temp_owner', roomCode, String(room.creatorTokenHash))) {
+        return true;
+      }
     }
-  }
-  const candidateToken = getCreatorTokenFromRequest(req);
-  if (candidateToken && room.creatorTokenHash) {
-    const candidateHash = hashCreatorToken(candidateToken);
-    if (timingSafeStringEqual(candidateHash, String(room.creatorTokenHash))) {
-      return true;
+    const candidateToken = getCreatorTokenFromRequest(req);
+    if (candidateToken && room.creatorTokenHash) {
+      const candidateHash = hashCreatorToken(candidateToken);
+      if (timingSafeStringEqual(candidateHash, String(room.creatorTokenHash))) {
+        return true;
+      }
     }
   }
   return false;
@@ -454,8 +457,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     try {
       const database = await getDb(req);
       const now = new Date();
+      const ownerKey = req.userId ? String(req.userId) : (req.isAdmin ? 'admin' : '');
       const query: any = {
-        ownerUserId: String(req.userId || ''),
+        ownerUserId: ownerKey,
         expiresAt: { $gt: now },
       };
       const rooms = await database.collection('temp_rooms').find(query).sort({ createdAt: -1 }).limit(50).toArray();
@@ -468,14 +472,18 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     }
   });
 
-  // Create a new Temp Drop room (works with OR without auth)
-  app.post('/api/temp-rooms', optionalAuth, ...withUploadLimit, async (req: any, res: any) => {
+  // Create a new Temp Space (authenticated users & admins only; share links can be opened by visitors)
+  app.post('/api/temp-rooms', requireAuth, ...withUploadLimit, async (req: any, res: any) => {
     try {
       const database = await getDb(req);
       const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const ownerKey = req.userId ? String(req.userId) : (req.isAdmin ? 'admin' : '');
+      if (!ownerKey) {
+        return apiError(res, 401, STANDARD_ERROR_CODES.UNAUTHORIZED, 'Sign in required to create a temp space', req.requestId);
+      }
 
       const rawTitle = typeof body.title === 'string' ? body.title.trim() : '';
-      const title = rawTitle ? rawTitle.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 80) : 'Temp Drop';
+      const title = rawTitle ? rawTitle.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 80) : 'Temp Space';
       const rawNote = typeof body.note === 'string' ? body.note.trim() : '';
       const note = rawNote ? rawNote.replace(/[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]/g, '').slice(0, 400) : '';
 
@@ -496,16 +504,15 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       }
       const passcodeHash = passcodeRaw ? await hashPasscode(passcodeRaw) : null;
 
-      // Limit concurrent active anonymous temp rooms per IP to prevent unauthenticated storage/resource sprawl
+      // Limit concurrent active temp spaces per non-admin user to prevent storage sprawl
       const creatorIp = getClientIp(req);
-      if (!req.userId && process.env.CLOUDYTE_TEST_MODE !== '1') {
-        const activeAnonRooms = await database.collection('temp_rooms').countDocuments({
-          ownerUserId: null,
-          creatorIp,
+      if (!req.isAdmin && process.env.CLOUDYTE_TEST_MODE !== '1') {
+        const activeUserRooms = await database.collection('temp_rooms').countDocuments({
+          ownerUserId: ownerKey,
           expiresAt: { $gt: new Date() },
         });
-        if (activeAnonRooms >= 10) {
-          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many active anonymous temp rooms from this IP. Wait for existing rooms to expire or sign in.', req.requestId, true);
+        if (activeUserRooms >= 50) {
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Active temp space limit (50) reached. Delete or wait for an existing space to expire.', req.requestId, true);
         }
       }
 
@@ -529,9 +536,6 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       };
 
       if (rawTargetAccountId) {
-        if (!req.userId) {
-          return apiError(res, 401, STANDARD_ERROR_CODES.UNAUTHORIZED, 'Sign in required to back a temp room with a cloud drive', req.requestId);
-        }
         const rawFolder = typeof body.targetFolderId === 'string' && body.targetFolderId.startsWith('folder:')
           ? body.targetFolderId.slice('folder:'.length)
           : body.targetFolderId;
@@ -575,7 +579,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       const isDriveBacked = driveConfig.storageMode === 'drive';
       const doc = {
         roomCode,
-        ownerUserId: req.userId ? String(req.userId) : null,
+        ownerUserId: ownerKey,
         creatorIp,
         creatorTokenHash,
         title,
@@ -677,8 +681,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     }
   });
 
-  // Update room settings / extend TTL (owner or creatorToken only)
-  app.patch('/api/temp-rooms/:roomCode', optionalAuth, async (req: any, res: any) => {
+  // Update room settings / extend TTL (authenticated owner or admin only)
+  app.patch('/api/temp-rooms/:roomCode', requireAuth, async (req: any, res: any) => {
     try {
       const roomCode = validateRoomCode(req.params.roomCode);
       if (!roomCode) {
@@ -690,7 +694,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
       }
       if (!isRequestRoomOwner(req, room)) {
-        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room creator can modify this temp room', req.requestId);
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can modify this temp space', req.requestId);
       }
 
       const body = req.body && typeof req.body === 'object' ? req.body : {};
@@ -741,8 +745,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     }
   });
 
-  // Delete an entire Temp Room and all disk/linked files (owner or creatorToken only)
-  app.delete('/api/temp-rooms/:roomCode', optionalAuth, async (req: any, res: any) => {
+  // Delete an entire Temp Space and all disk/linked files (authenticated owner or admin only)
+  app.delete('/api/temp-rooms/:roomCode', requireAuth, async (req: any, res: any) => {
     try {
       const roomCode = validateRoomCode(req.params.roomCode);
       if (!roomCode) {
@@ -754,7 +758,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found', req.requestId);
       }
       if (!isRequestRoomOwner(req, room)) {
-        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room creator can delete this temp room', req.requestId);
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can delete this temp space', req.requestId);
       }
 
       if (room.storageMode === 'drive' && room.deleteOnExpire) {
@@ -1281,8 +1285,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
     }
   });
 
-  // Delete a single file inside a Temp Room (owner or creatorToken only)
-  app.delete('/api/temp-rooms/:roomCode/files/:fileId', optionalAuth, async (req: any, res: any) => {
+  // Delete a single file inside a Temp Space (authenticated owner or admin only)
+  app.delete('/api/temp-rooms/:roomCode/files/:fileId', requireAuth, async (req: any, res: any) => {
     try {
       const roomCode = validateRoomCode(req.params.roomCode);
       const fileId = typeof req.params.fileId === 'string' ? req.params.fileId.trim() : '';
@@ -1295,7 +1299,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
       }
       if (!isRequestRoomOwner(req, room)) {
-        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room creator can delete temp files', req.requestId);
+        return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Only the room owner or admin can delete temp files', req.requestId);
       }
 
       const fileDoc = await database.collection('temp_files').findOne({ _id: new ObjectId(fileId), roomCode });
