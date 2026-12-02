@@ -57,13 +57,18 @@ const PORT       = process.env.PORT || 3000;
 
 const SALT_ROUNDS = 10;
 const isProduction = process.env.NODE_ENV === 'production';
-const ADMIN_USERNAME = process.env.ADMIN_USERNAME || (isProduction ? '' : 'admin');
-const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || (isProduction ? '' : 'password');
+const isTestMode = process.env.CLOUDYTE_TEST_MODE === '1';
+const ADMIN_USERNAME = (process.env.ADMIN_USERNAME || (isTestMode ? 'admin' : '')).trim();
+const ADMIN_PASSWORD = (process.env.ADMIN_PASSWORD || (isTestMode ? 'password' : '')).trim();
 if (isProduction && (!ADMIN_USERNAME || !ADMIN_PASSWORD || ADMIN_PASSWORD === 'password')) {
   throw new Error('ADMIN_USERNAME and a non-default ADMIN_PASSWORD are required in production');
 }
-const BASIC_AUTH_ENABLED = Boolean(ADMIN_USERNAME && ADMIN_PASSWORD);
-const AUTH_TOKEN         = BASIC_AUTH_ENABLED ? Buffer.from(`${ADMIN_USERNAME}:${ADMIN_PASSWORD}`).toString('base64') : '';
+const BASIC_AUTH_ENABLED = Boolean(
+  ADMIN_USERNAME &&
+  ADMIN_PASSWORD &&
+  (isTestMode || ADMIN_PASSWORD !== 'password')
+);
+const AUTH_TOKEN = BASIC_AUTH_ENABLED ? Buffer.from(`${ADMIN_USERNAME}:${ADMIN_PASSWORD}`).toString('base64') : '';
 
 function timingSafeEqualStrings(a: string, b: string): boolean {
   const hashA = crypto.createHash('sha256').update(a).digest();
@@ -74,11 +79,14 @@ function timingSafeEqualStrings(a: string, b: string): boolean {
 const MICROSOFT_CLIENT_ID = process.env.MICROSOFT_CLIENT_ID;
 const MICROSOFT_CLIENT_SECRET = process.env.MICROSOFT_CLIENT_SECRET;
 const MICROSOFT_REDIRECT_URI = `${process.env.APP_URL}/auth/microsoft/callback`;
-const MEDIA_SIGNING_SECRET = process.env.MEDIA_SIGNING_SECRET || (
-  (ADMIN_PASSWORD || process.env.MONGODB_URI || process.env.TELEGRAM_BOT_TOKEN)
-    ? crypto.createHash('sha256').update(`cloudyte-media-sig:${ADMIN_PASSWORD}:${process.env.MONGODB_URI || ''}:${process.env.TELEGRAM_BOT_TOKEN || ''}`).digest('hex')
-    : crypto.randomBytes(32).toString('hex')
-);
+const MEDIA_SIGNING_SECRET = (() => {
+  const envSecret = (process.env.MEDIA_SIGNING_SECRET || '').trim();
+  if (envSecret.length >= 16) return envSecret;
+  if (isProduction) {
+    throw new Error('MEDIA_SIGNING_SECRET (at least 16 characters) is required in production');
+  }
+  return crypto.randomBytes(32).toString('hex');
+})();
 const JOB_MAX_ATTEMPTS = Number(process.env.JOB_MAX_ATTEMPTS || 3);
 const JOB_LEASE_MS = 10 * 60 * 1000;
 
@@ -507,6 +515,11 @@ const nanoid   = (length = 12) => {
   return nanoid12();
 };
 
+/** Generates a 128-bit CSPRNG URL-safe share identifier. */
+export function generateShareId(): string {
+  return crypto.randomBytes(16).toString('base64url');
+}
+
 function escapeRegex(str: string) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
@@ -918,15 +931,16 @@ export function resetLoginAttemptsForTest() {
 }
 
 export function getClientIp(req: any): string {
-  const xff = typeof req?.headers?.['x-forwarded-for'] === 'string'
-    ? req.headers['x-forwarded-for'].split(',')[0].trim()
-    : '';
-  return xff || req?.ip || req?.socket?.remoteAddress || 'unknown';
+  // Rely on Express req.ip (governed by app.set('trust proxy', ...)) instead of trusting raw X-Forwarded-For
+  return String(req?.ip || req?.socket?.remoteAddress || 'unknown').trim();
 }
 
 export function checkLoginAllowed(username: string, ip: string): { allowed: boolean; retryAfterSec: number; failures: number } {
   const now = Date.now();
-  const keys = [`user:${username.toLowerCase()}`, `ip:${ip}`];
+  // Scope username lockout to (username, ip) + per-IP bucket so a remote attacker cannot DoS-lock another user's account
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanIp = String(ip || 'unknown').trim();
+  const keys = [`userip:${cleanUser}:${cleanIp}`, `ip:${cleanIp}`];
   let maxFailures = 0;
   for (const key of keys) {
     const entry = loginAttemptsByKey.get(key);
@@ -949,7 +963,9 @@ export function checkLoginAllowed(username: string, ip: string): { allowed: bool
 
 export async function recordLoginFailure(username: string, ip: string): Promise<{ locked: boolean; retryAfterSec: number; failures: number }> {
   const now = Date.now();
-  const keys = [`user:${username.toLowerCase()}`, `ip:${ip}`];
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanIp = String(ip || 'unknown').trim();
+  const keys = [`userip:${cleanUser}:${cleanIp}`, `ip:${cleanIp}`];
   let maxCount = 0;
   let lockedUntil: number | null = null;
   for (const key of keys) {
@@ -981,33 +997,142 @@ export async function recordLoginFailure(username: string, ip: string): Promise<
 }
 
 export function recordLoginSuccess(username: string, ip: string) {
-  loginAttemptsByKey.delete(`user:${username.toLowerCase()}`);
-  loginAttemptsByKey.delete(`ip:${ip}`);
+  const cleanUser = String(username || '').trim().toLowerCase();
+  const cleanIp = String(ip || 'unknown').trim();
+  loginAttemptsByKey.delete(`userip:${cleanUser}:${cleanIp}`);
+  loginAttemptsByKey.delete(`ip:${cleanIp}`);
+}
+
+export const SESSION_COOKIE_NAME = 'cloudyte_session';
+
+export function getCookieValue(req: any, name: string): string | null {
+  const rawCookie = typeof req?.headers?.cookie === 'string' ? req.headers.cookie : '';
+  if (!rawCookie || !name) return null;
+  const parts = rawCookie.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      try {
+        const val = decodeURIComponent(part.slice(eqIdx + 1).trim());
+        return val || null;
+      } catch {
+        return part.slice(eqIdx + 1).trim() || null;
+      }
+    }
+  }
+  return null;
+}
+
+export function setHttpOnlyCookie(
+  req: any,
+  res: any,
+  name: string,
+  value: string,
+  maxAgeSec: number,
+  pathAttr = '/'
+) {
+  const isSecure = Boolean(
+    req?.secure ||
+    String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim().toLowerCase() === 'https' ||
+    isProduction ||
+    String(process.env.APP_URL || '').startsWith('https://')
+  );
+  const attrs = [
+    `${name}=${encodeURIComponent(value)}`,
+    `Path=${pathAttr}`,
+    'HttpOnly',
+    `Max-Age=${Math.max(0, Math.floor(maxAgeSec))}`,
+  ];
+  if (isSecure) {
+    attrs.push('Secure', 'SameSite=None', 'Partitioned');
+  } else {
+    attrs.push('SameSite=Lax');
+  }
+  res.append('Set-Cookie', attrs.join('; '));
+}
+
+export function createSignedScopedToken(scope: string, subject: string, versionTag: string, ttlSec: number): string {
+  const exp = Math.floor(Date.now() / 1000) + Math.max(60, Math.floor(ttlSec));
+  const payload = `${scope}:${subject}:${versionTag}:${exp}`;
+  const sig = crypto.createHmac('sha256', MEDIA_SIGNING_SECRET).update(payload).digest('base64url');
+  return `${exp}.${sig}`;
+}
+
+export function verifySignedScopedToken(
+  token: string | null | undefined,
+  scope: string,
+  subject: string,
+  versionTag: string
+): boolean {
+  if (!token || typeof token !== 'string') return false;
+  const dotIdx = token.indexOf('.');
+  if (dotIdx <= 0) return false;
+  const expRaw = token.slice(0, dotIdx);
+  const sig = token.slice(dotIdx + 1);
+  const exp = Number(expRaw);
+  if (!Number.isSafeInteger(exp) || exp <= Math.floor(Date.now() / 1000) || !sig) return false;
+  const payload = `${scope}:${subject}:${versionTag}:${exp}`;
+  const expected = crypto.createHmac('sha256', MEDIA_SIGNING_SECRET).update(payload).digest('base64url');
+  const actualBuf = Buffer.from(sig);
+  const expectedBuf = Buffer.from(expected);
+  return actualBuf.length === expectedBuf.length && crypto.timingSafeEqual(actualBuf, expectedBuf);
+}
+
+export function parseSessionCookie(req: any): string | null {
+  return getCookieValue(req, SESSION_COOKIE_NAME);
+}
+
+export function setSessionCookie(req: any, res: any, token: string, maxAgeSec = Math.floor(SESSION_TTL_MS / 1000)) {
+  setHttpOnlyCookie(req, res, SESSION_COOKIE_NAME, token, maxAgeSec, '/');
+}
+
+export function clearSessionCookie(req: any, res: any) {
+  setSessionCookie(req, res, '', 0);
 }
 
 // ─── Origin Verification Middleware ──────────────────────────────────────────
 export function originGuardMiddleware(req: any, res: any, next: any) {
   const method = String(req.method || 'GET').toUpperCase();
   if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') return next();
-  const allowedEnv = (process.env.ALLOWED_ORIGINS || '').trim();
-  if (!allowedEnv) return next();
+
   const origin = typeof req.headers?.origin === 'string' ? req.headers.origin.trim().replace(/\/$/, '') : '';
-  if (!origin) return next();
-  const allowedSet = new Set(
-    allowedEnv
-      .split(',')
-      .map((s) => s.trim().replace(/\/$/, ''))
-      .filter(Boolean)
-  );
-  if (baseUrl) allowedSet.add(baseUrl.replace(/\/$/, ''));
-  const hostHeader = typeof req.headers?.host === 'string' ? req.headers.host.trim() : '';
-  if (hostHeader) {
-    allowedSet.add(`http://${hostHeader}`);
-    allowedSet.add(`https://${hostHeader}`);
+  const allowedEnv = (process.env.ALLOWED_ORIGINS || '').trim();
+  const hasCookieAuth = Boolean(parseSessionCookie(req)) && !req.headers?.authorization;
+
+  if (allowedEnv) {
+    if (!origin) return next();
+    const allowedSet = new Set(
+      allowedEnv
+        .split(',')
+        .map((s) => s.trim().replace(/\/$/, ''))
+        .filter(Boolean)
+    );
+    if (baseUrl) allowedSet.add(baseUrl.replace(/\/$/, ''));
+    if (!allowedSet.has(origin)) {
+      recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin request denied by ALLOWED_ORIGINS policy', req.requestId, false);
+    }
+    return next();
   }
-  if (!allowedSet.has(origin)) {
-    recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
-    return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin request denied by ALLOWED_ORIGINS policy', req.requestId, false);
+
+  // CSRF defense for cookie-authenticated state-changing requests when ALLOWED_ORIGINS is not explicitly configured
+  if (hasCookieAuth && origin) {
+    const expectedHosts = new Set<string>();
+    if (baseUrl) {
+      try { expectedHosts.add(new URL(baseUrl).origin); } catch { /* ignore */ }
+    }
+    const xfHost = typeof req.headers?.['x-forwarded-host'] === 'string' ? req.headers['x-forwarded-host'].split(',')[0].trim() : '';
+    const reqHost = xfHost || (typeof req.headers?.host === 'string' ? req.headers.host.trim() : '');
+    if (reqHost) {
+      expectedHosts.add(`https://${reqHost}`);
+      expectedHosts.add(`http://${reqHost}`);
+    }
+    if (!expectedHosts.has(origin)) {
+      recordAuditEvent('origin_rejected', { origin, path: req.path, method, ip: getClientIp(req) });
+      return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Cross-origin cookie request denied', req.requestId, false);
+    }
   }
   return next();
 }
@@ -1027,11 +1152,60 @@ function parseDeviceNameFromRequest(req: any): string {
 }
 
 /**
+ * Rejects Personal Access Tokens on privileged interactive-only endpoints (token management, sessions, admin, settings).
+ */
+export function requireInteractiveSession(req: any, res: any, next: any) {
+  if (req.authType === 'pat' || req.isPat) {
+    recordAuditEvent('pat_interactive_route_denied', {
+      userId: req.userId ? String(req.userId) : null,
+      tokenId: req.tokenId || null,
+      path: req.path,
+      method: req.method,
+    });
+    return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'This endpoint requires an interactive session, not a Personal Access Token', req.requestId, false);
+  }
+  return next();
+}
+
+/**
+ * Checks whether a resolved file/folder path is within a PAT's rootFolderId confinement (if any).
+ */
+export function isFolderWithinConfinement(req: any, resolvedFolder: string | null | undefined): boolean {
+  const rootFolder = req?.tokenConfinement?.rootFolderId ? String(req.tokenConfinement.rootFolderId).trim().replace(/^\/+|\/+$/g, '') : '';
+  if (!rootFolder || rootFolder === 'root') return true;
+  const candidate = String(resolvedFolder || '').trim().replace(/^\/+|\/+$/g, '');
+  return candidate === rootFolder || candidate.startsWith(`${rootFolder}/`);
+}
+
+/**
  * Enforces API-token scope ('read' | 'write' | 'delete' | 'share') and optional accountId / rootFolderId confinement.
  */
 function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
   const fullPath = String(req.originalUrl || req.url || req.path || '');
   const pathOnly = fullPath.split('?')[0];
+
+  // Defense-in-depth: PATs may never manage tokens, sessions, account settings, or admin endpoints
+  if (
+    req.authType === 'pat' &&
+    (
+      pathOnly === '/api/tokens' ||
+      pathOnly.startsWith('/api/tokens/') ||
+      pathOnly === '/api/sessions' ||
+      pathOnly.startsWith('/api/sessions/') ||
+      pathOnly === '/api/user/settings' ||
+      pathOnly.startsWith('/api/admin/')
+    )
+  ) {
+    recordAuditEvent('pat_privileged_route_denied', {
+      userId: req.userId ? String(req.userId) : null,
+      tokenId: req.tokenId || null,
+      path: pathOnly,
+      method: req.method,
+    });
+    apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Personal access tokens cannot access this endpoint', req.requestId, false);
+    return false;
+  }
+
   if (pathOnly === '/mcp' || pathOnly === '/api/mcp') {
     return true;
   }
@@ -1112,20 +1286,21 @@ function enforceTokenScopeAndConfinement(req: any, res: any): boolean {
   return true;
 }
 
-// ─── Auth Middleware with NodeCache (Sessions + Plaintext Personal Access Tokens) ──
+// ─── Auth Middleware with NodeCache (Sessions + Personal Access Tokens) ──────
 const requireAuth = async (req: any, res: any, next: any) => {
   req.db = db;
-  const authHeader     = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : undefined;
+  const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
 
   if (BASIC_AUTH_ENABLED && authHeader && timingSafeEqualStrings(authHeader, `Basic ${AUTH_TOKEN}`)) {
     req.isAdmin = true;
+    req.authType = 'basic';
     return next();
   }
 
-  // Keep ?token= query auth working, but prefer Authorization header
+  // Accept Authorization: Bearer header or HttpOnly session cookie (never URL query ?token=)
   const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const token = bearerToken || (tokenFromQuery ? tokenFromQuery.trim() : null);
+  const cookieToken = !bearerToken ? parseSessionCookie(req) : null;
+  const token = bearerToken || cookieToken;
   if (token && token.length <= 256) {
     const clientIp = getClientIp(req);
     const cachedAuth = authCache.get(token) as any;
@@ -1171,7 +1346,9 @@ const requireAuth = async (req: any, res: any, next: any) => {
         }
       }
       req.userId           = cachedAuth.userId;
-      req.isAdmin          = cachedAuth.isAdmin;
+      req.isAdmin          = cachedAuth.isPat ? false : !!cachedAuth.isAdmin;
+      req.isPat            = Boolean(cachedAuth.isPat);
+      req.authType         = cachedAuth.isPat ? 'pat' : 'session';
       req.user             = cachedAuth.user;
       req.sessionId        = cachedAuth.sessionId;
       req.token            = token;
@@ -1183,7 +1360,7 @@ const requireAuth = async (req: any, res: any, next: any) => {
     }
 
     if (req.db) {
-      // 1. Check server-side sessions collection (plaintext token)
+      // 1. Check server-side sessions collection
       const session = await req.db.collection('sessions').findOne({ token });
       if (session) {
         if (session.revokedAt) {
@@ -1219,10 +1396,12 @@ const requireAuth = async (req: any, res: any, next: any) => {
               { $set: { sessionId, lastActiveAt: newNow, lastUsedAt: newNow, ip: clientIp, ipHistory, expiresAt: newExp } }
             ).catch(() => {});
           }
-          const authData = { userId: user._id, isAdmin: !!user.isAdmin, user, sessionId, expiresAt: nextExpMs, lastTouchedAt, ipHistory };
+          const authData = { userId: user._id, isAdmin: !!user.isAdmin, isPat: false, user, sessionId, expiresAt: nextExpMs, lastTouchedAt, ipHistory };
           authCache.set(token, authData);
           req.userId    = user._id;
           req.isAdmin   = !!user.isAdmin;
+          req.isPat     = false;
+          req.authType  = 'session';
           req.user      = user;
           req.sessionId = sessionId;
           req.token     = token;
@@ -1230,8 +1409,8 @@ const requireAuth = async (req: any, res: any, next: any) => {
         }
       }
 
-      // 2. Check Personal Access Tokens (`api_tokens` collection, plaintext token as requested)
-      const pat = typeof req.db.collection === 'function'
+      // 2. Check Personal Access Tokens (`api_tokens` collection) — only via Authorization: Bearer header
+      const pat = bearerToken && typeof req.db.collection === 'function'
         ? await req.db.collection('api_tokens').findOne({ token })
         : null;
       if (pat) {
@@ -1258,7 +1437,7 @@ const requireAuth = async (req: any, res: any, next: any) => {
             : null;
           const authData = {
             userId: user._id,
-            isAdmin: !!user.isAdmin,
+            isAdmin: false, // PATs never implicitly inherit admin privileges
             user,
             sessionId: `pat:${pat.tokenId || pat._id}`,
             tokenId: String(pat.tokenId || pat._id),
@@ -1270,7 +1449,9 @@ const requireAuth = async (req: any, res: any, next: any) => {
           };
           authCache.set(token, authData);
           req.userId           = user._id;
-          req.isAdmin          = !!user.isAdmin;
+          req.isAdmin          = false;
+          req.isPat            = true;
+          req.authType         = 'pat';
           req.user             = user;
           req.sessionId        = authData.sessionId;
           req.token            = token;
@@ -1300,8 +1481,8 @@ const requireAuthOrSignedMedia = async (req: any, res: any, next: any) => {
 const optionalAuth = async (req: any, _res: any, next: any) => {
   req.db = db;
   const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : undefined;
-  if (!authHeader && !tokenFromQuery) return next();
+  const cookieToken = parseSessionCookie(req);
+  if (!authHeader && !cookieToken) return next();
   let advanced = false;
   const finishAnonymous = () => {
     if (advanced) return;

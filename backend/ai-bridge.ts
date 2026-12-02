@@ -15,6 +15,7 @@ import {
   sniffMagicMimeType,
   isSafeProviderItemId,
   escapeDriveQueryValue,
+  encodeOneDriveSearchTerm,
 } from './protocol.ts';
 
 import {
@@ -29,6 +30,8 @@ import {
   driveCache,
   invalidateDriveCache,
   nanoid,
+  generateShareId,
+  isFolderWithinConfinement,
   escapeRegex,
   requireAuth,
 } from './core.ts';
@@ -105,33 +108,72 @@ function isDisallowedIpv4(ip: string): boolean {
   return false;
 }
 
+function expandIpv6ToWords(ip: string): number[] | null {
+  let addr = ip.toLowerCase();
+  // Convert trailing embedded IPv4 (e.g. ::ffff:127.0.0.1 or ::127.0.0.1) into two 16-bit words
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4Part = addr.slice(lastColon + 1);
+    if (net.isIP(v4Part) !== 4) return null;
+    const octets = v4Part.split('.').map(Number);
+    const w1 = ((octets[0] << 8) | octets[1]).toString(16);
+    const w2 = ((octets[2] << 8) | octets[3]).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${w1}:${w2}`;
+  }
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+  const left = halves[0] ? halves[0].split(':').filter(Boolean) : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(':').filter(Boolean) : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 && missing !== 0) return null;
+  if (missing < 0) return null;
+  const full = [...left, ...Array(missing).fill('0'), ...right];
+  if (full.length !== 8) return null;
+  const words: number[] = [];
+  for (const seg of full) {
+    if (!/^[0-9a-f]{1,4}$/.test(seg)) return null;
+    words.push(parseInt(seg, 16));
+  }
+  return words;
+}
+
 function isDisallowedIp(rawIp: string): boolean {
   const ip = String(rawIp || '').trim().toLowerCase().replace(/^\[|\]$/g, '').split('%')[0];
   const ipVersion = net.isIP(ip);
   if (ipVersion === 4) return isDisallowedIpv4(ip);
   if (ipVersion !== 6) return true;
 
-  if (ip === '::' || ip === '::1') return true;
-  if (ip.startsWith('fc') || ip.startsWith('fd')) return true; // ULA fc00::/7
-  if (/^fe[89ab][0-9a-f]:/i.test(ip) || /^fe[89ab][0-9a-f]$/i.test(ip)) return true; // fe80::/10 link-local
-  if (ip.startsWith('ff')) return true; // ff00::/8 multicast
+  const words = expandIpv6ToWords(ip);
+  if (!words) return true;
 
-  const mappedMatch = ip.match(/^::ffff:(\d+\.\d+\.\d+\.\d+)$/i);
-  if (mappedMatch) return isDisallowedIpv4(mappedMatch[1]);
-  if (ip.startsWith('::ffff:')) {
-    // Hex-encoded IPv4-mapped address e.g. ::ffff:7f00:1
-    const hexPart = ip.slice('::ffff:'.length);
-    const groups = hexPart.split(':');
-    if (groups.length === 2) {
-      const hi = parseInt(groups[0], 16);
-      const lo = parseInt(groups[1], 16);
-      if (Number.isInteger(hi) && Number.isInteger(lo)) {
-        const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-        return isDisallowedIpv4(ipv4);
-      }
-    }
-    return true;
+  const [w0, w1, w2, w3, w4, w5, w6, w7] = words;
+  const isAllZeroPrefix96 = w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0;
+  // ::/128, ::1/128, and IPv4-compatible ::/96
+  if (isAllZeroPrefix96) return true;
+  // IPv4-mapped ::ffff:0:0/96 -> inspect embedded IPv4
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0xffff) {
+    const ipv4 = `${(w6 >> 8) & 0xff}.${w6 & 0xff}.${(w7 >> 8) & 0xff}.${w7 & 0xff}`;
+    return isDisallowedIpv4(ipv4);
   }
+  // IPv4-translated ::ffff:0:0:0/96
+  if (w0 === 0 && w1 === 0 && w2 === 0 && w3 === 0 && w4 === 0xffff && w5 === 0) return true;
+  // NAT64 well-known 64:ff9b::/96 and local-use 64:ff9b:1::/48
+  if (w0 === 0x0064 && w1 === 0xff9b && (w2 === 0x0001 || (w2 === 0 && w3 === 0 && w4 === 0 && w5 === 0))) return true;
+  // Discard prefix 100::/64
+  if (w0 === 0x0100 && w1 === 0 && w2 === 0 && w3 === 0) return true;
+  // Teredo 2001::/32, Benchmarking 2001:2::/48, Documentation 2001:db8::/32, ORCHID 2001:10::/28 & 2001:20::/28
+  if (w0 === 0x2001 && (w1 === 0x0000 || (w1 === 0x0002 && w2 === 0) || w1 === 0x0db8 || (w1 & 0xfff0) === 0x0010 || (w1 & 0xfff0) === 0x0020)) return true;
+  // 6to4 2002::/16 (check embedded IPv4 in w1:w2 as well, or disallow entirely)
+  if (w0 === 0x2002) return true;
+  // ULA fc00::/7
+  if ((w0 & 0xfe00) === 0xfc00) return true;
+  // Link-local fe80::/10 and deprecated site-local fec0::/10
+  if ((w0 & 0xffc0) === 0xfe80 || (w0 & 0xffc0) === 0xfec0) return true;
+  // Multicast ff00::/8
+  if ((w0 & 0xff00) === 0xff00) return true;
+  // Only allow Global Unicast 2000::/3
+  if ((w0 & 0xe000) !== 0x2000) return true;
+
   return false;
 }
 
@@ -569,11 +611,11 @@ async function executeListFiles(req: any, database: any, args: { accountId: stri
     let rawFiles: any[] = [];
     const confinedRoot = req.tokenConfinement?.rootFolderId ? String(req.tokenConfinement.rootFolderId) : '';
     if (search) {
-      const cleanSearch = search.replace(/[\r\n\0]/g, '').replace(/'/g, "''");
+      const encodedSearch = encodeOneDriveSearchTerm(search);
       const searchBase = confinedRoot && confinedRoot !== 'root'
         ? `/me/drive/items/${encodeURIComponent(confinedRoot)}`
         : '/me/drive/root';
-      const r = await c.api(`${searchBase}/search(q='${cleanSearch}')`).top(limit).get();
+      const r = await c.api(`${searchBase}/search(q='${encodedSearch}')`).top(limit).get();
       rawFiles = r.value || [];
     } else {
       const fid = folderResolution.folderId || 'root';
@@ -761,8 +803,7 @@ async function executeMoveOrCopySingleFile(
       newMeta.date = Math.floor(Date.now() / 1000);
       newMeta.createdAt = now;
       newMeta.updatedAt = now;
-      if (meta.isEncrypted) delete newMeta.shareId;
-      else newMeta.shareId = nanoid(6);
+      delete newMeta.shareId;
       if (!meta.isEncrypted && meta.folder === realTargetId) {
         newMeta.name = newMeta.name.replace(/(\.[^.]+)$|$/, ' - Copy$1');
       }
@@ -1005,12 +1046,14 @@ async function executeCreateShareLink(
   const cleanPin = typeof args.pin === 'string' && args.pin.trim() ? args.pin.trim().slice(0, 32) : null;
   const allowDownload = args.allowDownload === undefined ? true : Boolean(args.allowDownload);
 
-  let shareId = meta?.shareId || nanoid(6);
+  if (account.accountType === 'tgdrive' && meta && !isFolderWithinConfinement(req, meta.folder)) {
+    throw Object.assign(new Error('Token is confined to a specific root folder'), { status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN });
+  }
+
+  let shareId = generateShareId();
   if (account.accountType === 'tgdrive') {
     if (!meta) throw Object.assign(new Error('File not found'), { status: 404, code: STANDARD_ERROR_CODES.NOT_FOUND });
-    if (!meta.shareId) {
-      await database.collection('tg_files').updateOne({ _id: meta._id }, { $set: { shareId } });
-    }
+    await database.collection('tg_files').updateOne({ _id: meta._id }, { $set: { shareId } });
     await database.collection('shares').updateOne(
       { shareId },
       {
@@ -1032,7 +1075,7 @@ async function executeCreateShareLink(
       { upsert: true }
     );
   } else {
-    shareId = nanoid(6);
+    shareId = generateShareId();
     await database.collection('shares').insertOne({
       shareId,
       userId: req.userId ? String(req.userId) : null,
@@ -1880,11 +1923,23 @@ export function registerAiBridgeRoutes(app: any, deps: AiBridgeDeps) {
     return { jsonrpc: '2.0', id, error: { code: -32601, message: `Method '${method}' not found` } };
   };
 
+  const MAX_MCP_BATCH_SIZE = 20;
   const handleMcpPost = async (req: any, res: any) => {
     const body = req.body;
     res.setHeader('Cache-Control', 'no-store');
     if (Array.isArray(body)) {
-      const responses = (await Promise.all(body.map((item) => dispatchMcpRpc(req, item)))).filter(Boolean);
+      if (body.length === 0 || body.length > MAX_MCP_BATCH_SIZE) {
+        return res.status(400).json({
+          jsonrpc: '2.0',
+          id: null,
+          error: { code: -32600, message: `JSON-RPC batch must contain between 1 and ${MAX_MCP_BATCH_SIZE} requests` },
+        });
+      }
+      const responses: any[] = [];
+      for (const item of body) {
+        const result = await dispatchMcpRpc(req, item);
+        if (result) responses.push(result);
+      }
       if (responses.length === 0) return res.status(202).end();
       return res.status(200).json(responses);
     }

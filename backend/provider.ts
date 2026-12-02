@@ -837,13 +837,11 @@ async function tgUploadFile(
       return { ...record, _id: record._id ?? ins?.insertedId };
     }
 
-    const shareId = nanoid(6);
     const record: any = {
       accountId:   new ObjectId(accountId),
       ...(userId ? { userId: String(userId) } : {}),
       messageId,
       ...(resolvedThreadId ? { threadId: resolvedThreadId } : {}),
-      shareId,
       name:        effectiveName,
       size:        stat.size,
       mimeType,
@@ -1008,8 +1006,12 @@ async function tgStreamFile(messageId: number, channelId: string, req: any, res:
         .reduce((max: number, val: number) => (val > max ? val : max), 0);
       if (largestPhoto > 0) totalSize = largestPhoto;
     }
+    const existingContentType = typeof res.getHeader('Content-Type') === 'string'
+      ? String(res.getHeader('Content-Type'))
+      : '';
     const baseMime = isEncrypted ? 'application/octet-stream' : (noteBuffer ? 'text/plain; charset=utf-8' : (meta?.mimeType || 'application/octet-stream'));
-    const contentType = baseMime === 'text/plain' ? 'text/plain; charset=utf-8' : baseMime;
+    const fallbackType = baseMime === 'text/plain' ? 'text/plain; charset=utf-8' : baseMime;
+    const contentType = existingContentType || fallbackType;
 
     const currentEtag = String(res.getHeader('ETag') || '');
     const effectiveRange = shouldHonorRangeHeader(req.headers, currentEtag) ? req.headers['range'] : undefined;
@@ -1159,11 +1161,12 @@ export function normaliseTgFile(f: any, accountId?: string) {
   }
 
   const mime = String(f.mimeType || '').toLowerCase();
+  const baseMimeNormalized = mime.split(';')[0].trim();
   let type   = 'other';
-  if (mime.includes('image'))        type = 'image';
-  else if (mime.includes('video'))   type = 'video';
-  else if (mime.includes('audio'))   type = 'audio';
-  else if (mime.includes('pdf'))     type = 'pdf';
+  if (mime.includes('image'))              type = 'image';
+  else if (mime.includes('video'))         type = 'video';
+  else if (mime.includes('audio'))         type = 'audio';
+  else if (baseMimeNormalized === 'application/pdf') type = 'pdf';
   else if (mime.includes('zip') || mime.includes('rar') || mime.includes('7z')) type = 'zip';
   else if (mime.includes('spreadsheet') || mime.includes('excel')) type = 'sheet';
   else if (mime.startsWith('text/') || mime.includes('document') || mime.includes('word')) type = 'doc';

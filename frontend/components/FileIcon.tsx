@@ -117,8 +117,7 @@ export default function FileIcon({
   // Full-bleed Android FileGridItem / FolderGridItem top preview area
   if (size === 'card') {
     if (file?.type === 'image' && accountId && showThumbnails && !imgFailed) {
-      const token = localStorage.getItem('cloudyte_token');
-      const url = `/api/download/${accountId}/${file.id}?preview=1&token=${token}`;
+      const url = `/api/download/${encodeURIComponent(accountId)}/${encodeURIComponent(file.id)}?preview=1`;
       return (
         <div className="w-full h-full overflow-hidden bg-[var(--hover)]/50 relative flex items-center justify-center">
           <img
@@ -185,8 +184,7 @@ export default function FileIcon({
       : 'w-9 h-9 rounded-xl';
 
   if (file?.type === 'image' && accountId && showThumbnails && !imgFailed) {
-    const token = localStorage.getItem('cloudyte_token');
-    const url = `/api/download/${accountId}/${file.id}?preview=1&token=${token}`;
+    const url = `/api/download/${encodeURIComponent(accountId)}/${encodeURIComponent(file.id)}?preview=1`;
     return (
       <div
         className={`${containerClass} shrink-0 overflow-hidden bg-[var(--hover)] relative flex items-center justify-center`}

@@ -497,6 +497,7 @@ export default function TempDropView({
 
         const xhr = new XMLHttpRequest();
         xhr.open('POST', `/api/temp-rooms/${encodeURIComponent(roomCode)}/upload`, true);
+        xhr.withCredentials = true;
         const headers = buildTempHeaders(roomCode);
         for (const key of Object.keys(headers)) {
           const val = headers[key];

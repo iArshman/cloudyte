@@ -69,6 +69,22 @@ function parseArgs(argv) {
   return { positionals, flags };
 }
 
+function assertSecureBaseUrl(baseUrl, allowInsecure = false) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    throw new Error('Invalid --url value. Provide a valid https:// URL.');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('--url must start with https:// (or http:// for localhost)');
+  }
+  const isLocalHost = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1' || parsed.hostname === '[::1]';
+  if (parsed.protocol === 'http:' && !isLocalHost && !allowInsecure) {
+    throw new Error('Refusing to send credentials over plaintext http:// to a remote host. Use https:// or pass --insecure to override.');
+  }
+}
+
 function resolveContext(flags, { requireAuth = true } = {}) {
   const cfg = loadConfig();
   const baseUrl = String(flags.url || process.env.CLOUDYTE_URL || cfg.url || '').trim().replace(/\/$/, '');
@@ -77,8 +93,10 @@ function resolveContext(flags, { requireAuth = true } = {}) {
     console.error('Error: Server URL not configured. Run:\n  node cloudyte.mjs login --url https://your-cloudyte-url --token <PAT>');
     process.exit(1);
   }
-  if (!/^https?:\/\//i.test(baseUrl)) {
-    console.error('Error: --url must start with http:// or https://');
+  try {
+    assertSecureBaseUrl(baseUrl, Boolean(flags.insecure));
+  } catch (err) {
+    console.error(`Error: ${err.message}`);
     process.exit(1);
   }
   if (requireAuth && !token) {
@@ -156,9 +174,10 @@ async function cmdLogin(flags) {
   const cfg = loadConfig();
   const url = String(flags.url || process.env.CLOUDYTE_URL || cfg.url || '').trim().replace(/\/$/, '');
   const token = String(flags.token || process.env.CLOUDYTE_TOKEN || '').trim();
-  if (!url || !/^https?:\/\//i.test(url)) {
+  if (!url) {
     throw new Error('Provide --url https://your-cloudyte-host');
   }
+  assertSecureBaseUrl(url, Boolean(flags.insecure));
   const nextCfg = { ...cfg, url };
   if (token) nextCfg.token = token;
   saveConfig(nextCfg);

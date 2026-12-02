@@ -33,6 +33,8 @@ import {
   shouldHonorRangeHeader,
   isSafeProviderItemId,
   escapeDriveQueryValue,
+  encodeOneDriveSearchTerm,
+  resolveSafeDownloadHeaders,
   isTrustedGraphNextLink,
   isValidHttpsUrl,
   TELEGRAM_ENCRYPTED_CAPTION_MARKER,
@@ -98,6 +100,7 @@ import {
   clearUserAuthCache,
   nanoid12,
   nanoid,
+  generateShareId,
   escapeRegex,
   upload,
   client,
@@ -111,9 +114,18 @@ import {
   checkLoginAllowed,
   recordLoginFailure,
   recordLoginSuccess,
+  getCookieValue,
+  setHttpOnlyCookie,
+  createSignedScopedToken,
+  verifySignedScopedToken,
+  parseSessionCookie,
+  setSessionCookie,
+  clearSessionCookie,
   originGuardMiddleware,
   parseDeviceNameFromRequest,
   requireAuth,
+  requireInteractiveSession,
+  isFolderWithinConfinement,
   requireAuthOrSignedMedia,
   oauth2Client,
   createOAuthState,
@@ -179,18 +191,38 @@ import { registerArchiveRoutes } from './archive.ts';
 
 // ─── Express app setup ────────────────────────────────────────────────────────
 export const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', process.env.TRUST_PROXY === 'true' ? 1 : false);
+const DUMMY_LOGIN_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8d2G6u3mP6tN8xH8gH3L5vC6pQ7n2a';
 app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  const strictFraming = process.env.NODE_ENV === 'production' && process.env.ALLOW_IFRAME_EMBED !== 'true';
+  if (strictFraming) {
+    res.setHeader('X-Frame-Options', 'DENY');
+  }
+  const baseCsp = [
+    "default-src 'self'",
+    "script-src 'self' 'unsafe-inline'",
+    "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com data:",
+    "img-src 'self' data: blob: https:",
+    "media-src 'self' blob: https:",
+    "connect-src 'self' https: wss:",
+    "object-src 'none'",
+    "base-uri 'self'",
+    ...(strictFraming ? ["frame-ancestors 'none'"] : []),
+  ].join('; ');
+  res.setHeader('Content-Security-Policy', baseCsp);
   if (process.env.NODE_ENV === 'production') res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
   const allowedOrigins = (process.env.ALLOWED_ORIGINS || '').split(',').map(value => value.trim()).filter(Boolean);
   const origin = req.headers.origin;
   if (origin && allowedOrigins.includes(origin)) {
     res.setHeader('Access-Control-Allow-Origin', origin);
+    res.setHeader('Access-Control-Allow-Credentials', 'true');
     res.setHeader('Vary', 'Origin');
-    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-File-Checksum, X-Chunk-Offset, X-Chunk-Sha256, X-Share-Pin, X-Device-Name, X-Temp-Creator-Token, X-Temp-Passcode');
+    res.setHeader('Access-Control-Allow-Headers', 'Authorization, Content-Type, X-Request-ID, Idempotency-Key, X-File-Checksum, X-Chunk-Offset, X-Chunk-Sha256, X-Share-Pin, X-Device-Name, X-Temp-Creator-Token, X-Temp-Passcode, X-Requested-With');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS');
   }
   if (req.method === 'OPTIONS') return res.sendStatus(204);
@@ -327,12 +359,28 @@ const downloadLimiter = rateLimit({
   message: { error: 'Download rate limit exceeded.', code: STANDARD_ERROR_CODES.RATE_LIMITED, retryable: true },
 });
 
+const heavyApiLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: Number(process.env.HEAVY_API_REQUESTS_PER_MIN || 60),
+  standardHeaders: true,
+  legacyHeaders: false,
+  skip: () => process.env.CLOUDYTE_TEST_MODE === '1',
+  message: { error: 'Rate limit exceeded for heavy operations. Please slow down.', code: STANDARD_ERROR_CODES.RATE_LIMITED, retryable: true },
+});
+
 app.use('/api/login', authLimiter);
 app.use('/api/register', authLimiter);
 app.use('/api/upload', uploadLimiter);
 app.use('/api/upload-sessions', uploadLimiter);
 app.use('/api/download', downloadLimiter);
 app.use('/api/public/download', downloadLimiter);
+app.use('/s', downloadLimiter);
+app.use('/mcp', heavyApiLimiter);
+app.use('/api/mcp', heavyApiLimiter);
+app.use('/api/ai', heavyApiLimiter);
+app.use('/api/archive', heavyApiLimiter);
+app.use('/api/tgdrive', heavyApiLimiter);
+app.use('/api/accounts/:accountId/manifest', heavyApiLimiter);
 
 // ─── Auth routes ─────────────────────────────────────────────────────────────
 app.post('/api/register', async (req, res) => {
@@ -372,7 +420,8 @@ app.post('/api/register', async (req, res) => {
     res.json({ success: true });
   } catch (err: any) {
     if (err.code === 11000) return res.status(400).json({ error: 'Username already exists' });
-    res.status(500).json({ error: err.message });
+    console.error('Register error:', err);
+    res.status(500).json({ error: 'Registration failed' });
   }
 });
 
@@ -423,16 +472,21 @@ app.post('/api/login', async (req: any, res: any) => {
   const database = db || await connectToMongo();
 
   const user = await database.collection('users').findOne({ username: cleanUsername });
-  if (!user || !user.isActive) {
+  // Always run bcrypt.compare (against dummy hash if missing/disabled) and return identical error to prevent user enumeration
+  const hashToCompare = user && user.isActive && typeof user.password === 'string'
+    ? user.password
+    : DUMMY_LOGIN_BCRYPT_HASH;
+  const match = await bcrypt.compare(password, hashToCompare);
+  if (!user || !user.isActive || !match) {
     const fail = await recordLoginFailure(cleanUsername, clientIp);
-    recordAuditEvent('login_failed', { username: cleanUsername, ip: clientIp, reason: 'invalid_user_or_disabled', failures: fail.failures, locked: fail.locked });
-    return res.status(401).json({ error: 'Invalid credentials or account disabled' });
-  }
-
-  const match = await bcrypt.compare(password, user.password);
-  if (!match) {
-    const fail = await recordLoginFailure(cleanUsername, clientIp);
-    recordAuditEvent('login_failed', { username: cleanUsername, userId: String(user._id), ip: clientIp, reason: 'bad_password', failures: fail.failures, locked: fail.locked });
+    recordAuditEvent('login_failed', {
+      username: cleanUsername,
+      userId: user ? String(user._id) : undefined,
+      ip: clientIp,
+      reason: !user || !user.isActive ? 'invalid_user_or_disabled' : 'bad_password',
+      failures: fail.failures,
+      locked: fail.locked,
+    });
     return res.status(401).json({ error: 'Invalid credentials' });
   }
 
@@ -447,7 +501,7 @@ app.post('/api/login', async (req: any, res: any) => {
 
   await database.collection('sessions').insertOne({
     sessionId,
-    token: sessionToken, // Stored in plaintext in DB as requested
+    token: sessionToken,
     userId: user._id,
     username: user.username,
     deviceName,
@@ -465,6 +519,7 @@ app.post('/api/login', async (req: any, res: any) => {
   authCache.set(sessionToken, {
     userId: user._id,
     isAdmin: !!user.isAdmin,
+    isPat: false,
     user,
     sessionId,
     ipHistory: [clientIp],
@@ -473,9 +528,13 @@ app.post('/api/login', async (req: any, res: any) => {
 
   recordAuditEvent('login_succeeded', { userId: String(user._id), username: user.username, sessionId, deviceName, ip: clientIp });
 
+  setSessionCookie(req, res, sessionToken, Math.floor(SESSION_TTL_MS / 1000));
   res.setHeader('Cache-Control', 'no-store');
   res.json({ success: true, token: sessionToken, sessionId, username: user.username, isAdmin: !!user.isAdmin });
 });
+
+// Reject PATs on all admin routes
+app.use('/api/admin', requireAuth, requireInteractiveSession);
 
 app.get('/api/admin/stats', requireAuth, async (req: any, res: any) => {
   if (!req.isAdmin) return res.status(403).json({ error: 'Forbidden' });
@@ -649,13 +708,24 @@ app.delete('/api/admin/users/:id', requireAuth, async (req: any, res: any) => {
     deleteThumbFiles(String(f._id), f.accountId ? String(f.accountId) : undefined);
   }
 
-  // Cleanup: delete accounts, files, sessions, key backups, upload sessions, and user
+  // Cleanup: delete accounts, files, sessions, PATs, shares, download tickets, temp rooms, jobs, key backups, upload sessions, and user
+  const userIdStr = String(req.params.id);
+  const userRooms = await database.collection('temp_rooms').find({ ownerUserId: userIdStr }, { projection: { roomCode: 1 } }).toArray();
+  const roomCodes = userRooms.map((r: any) => r.roomCode).filter(Boolean);
   await database.collection('accounts').deleteMany({ userId: req.params.id });
   await database.collection('tg_files').deleteMany({ userId: req.params.id });
   await database.collection('tg_folders').deleteMany({ userId: req.params.id });
-  await database.collection('account_encryption_backups').deleteMany({ userId: String(req.params.id) });
-  await database.collection('upload_sessions').deleteMany({ userId: String(req.params.id) });
+  await database.collection('account_encryption_backups').deleteMany({ userId: userIdStr });
+  await database.collection('upload_sessions').deleteMany({ userId: userIdStr });
   await database.collection('sessions').deleteMany({ userId: req.params.id });
+  await database.collection('api_tokens').deleteMany({ userId: req.params.id });
+  await database.collection('shares').deleteMany({ userId: userIdStr });
+  await database.collection('download_tickets').deleteMany({ userId: userIdStr });
+  await database.collection('jobs').deleteMany({ 'payload.userId': userIdStr });
+  if (roomCodes.length > 0) {
+    await database.collection('temp_files').deleteMany({ roomCode: { $in: roomCodes } });
+  }
+  await database.collection('temp_rooms').deleteMany({ ownerUserId: userIdStr });
   await database.collection('users').deleteOne({ _id: req.params.id });
 
   clearUserAuthCache(req.params.id);
@@ -715,20 +785,21 @@ app.post('/api/admin/settings', requireAuth, async (req: any, res: any) => {
 });
 
 app.post('/api/logout', async (req, res) => {
-  const authHeader     = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
-  const tokenFromQuery = typeof req.query.token === 'string' ? req.query.token : undefined;
-  const bearerToken    = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
-  const token          = bearerToken || (tokenFromQuery ? tokenFromQuery.trim() : null);
+  const authHeader  = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+  const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : null;
+  const cookieToken = parseSessionCookie(req);
+  const token       = bearerToken || cookieToken;
   if (token && token.length <= 256) {
     authCache.del(token);
     const database = db || await connectToMongo();
     await database.collection('sessions').deleteOne({ token });
   }
+  clearSessionCookie(req, res);
   res.json({ success: true });
 });
 
 // ─── Active Sessions, Device Management & Personal Access Tokens ─────────────
-app.get('/api/sessions', requireAuth, async (req: any, res: any) => {
+app.get('/api/sessions', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   if (!req.userId) return res.json([]);
   const now = Date.now();
@@ -774,7 +845,7 @@ app.get('/api/sessions', requireAuth, async (req: any, res: any) => {
   res.json(sessions);
 });
 
-app.delete('/api/sessions/:sessionId', requireAuth, async (req: any, res: any) => {
+app.delete('/api/sessions/:sessionId', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const targetId = String(req.params.sessionId || '').trim();
   if (!targetId) return apiError(res, 400, 'BAD_REQUEST', 'Session ID required', req.requestId);
@@ -797,7 +868,7 @@ app.delete('/api/sessions/:sessionId', requireAuth, async (req: any, res: any) =
   res.json({ success: true, revokedSessionId: targetId });
 });
 
-app.delete('/api/sessions', requireAuth, async (req: any, res: any) => {
+app.delete('/api/sessions', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   if (!req.userId) return apiError(res, 401, 'AUTH_REQUIRED', 'Unauthorized', req.requestId);
 
@@ -814,33 +885,37 @@ app.delete('/api/sessions', requireAuth, async (req: any, res: any) => {
   res.json({ success: true, revokedCount: delRes.deletedCount || toRevoke.length });
 });
 
-// ─── Personal Access Tokens (stored in plaintext in DB as requested) ──────────
+// ─── Personal Access Tokens ───────────────────────────────────────────────────
 const ALLOWED_PAT_SCOPES = new Set(['read', 'write', 'delete', 'share']);
 
-app.get('/api/tokens', requireAuth, async (req: any, res: any) => {
+app.get('/api/tokens', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   if (!req.userId) return res.json([]);
   const docs = await database.collection('api_tokens')
     .find({ userId: req.userId, revokedAt: null })
     .sort({ createdAt: -1 })
     .toArray();
-  const tokens = docs.map((t: any) => ({
-    id: String(t.tokenId || t._id),
-    tokenId: String(t.tokenId || t._id),
-    name: t.name,
-    token: t.token,
-    scopes: Array.isArray(t.scopes) ? t.scopes : ['read', 'write'],
-    accountId: t.accountId || null,
-    rootFolderId: t.rootFolderId || null,
-    createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
-    lastUsedAt: t.lastUsedAt ? new Date(t.lastUsedAt).toISOString() : null,
-    expiresAt: t.expiresAt ? new Date(t.expiresAt).toISOString() : null,
-  }));
+  const tokens = docs.map((t: any) => {
+    const raw = String(t.token || '');
+    const tokenPreview = raw.length > 14 ? `${raw.slice(0, 10)}…${raw.slice(-4)}` : 'pat_****';
+    return {
+      id: String(t.tokenId || t._id),
+      tokenId: String(t.tokenId || t._id),
+      name: t.name,
+      tokenPreview,
+      scopes: Array.isArray(t.scopes) ? t.scopes : ['read', 'write'],
+      accountId: t.accountId || null,
+      rootFolderId: t.rootFolderId || null,
+      createdAt: t.createdAt ? new Date(t.createdAt).toISOString() : null,
+      lastUsedAt: t.lastUsedAt ? new Date(t.lastUsedAt).toISOString() : null,
+      expiresAt: t.expiresAt ? new Date(t.expiresAt).toISOString() : null,
+    };
+  });
   res.setHeader('Cache-Control', 'no-store');
   res.json(tokens);
 });
 
-app.post('/api/tokens', requireAuth, async (req: any, res: any) => {
+app.post('/api/tokens', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   if (!req.userId) return apiError(res, 401, STANDARD_ERROR_CODES.UNAUTHORIZED, 'User context required', req.requestId);
   const { name, scopes: rawScopes, accountId, rootFolderId, expiresInDays } = req.body || {};
@@ -903,7 +978,7 @@ app.post('/api/tokens', requireAuth, async (req: any, res: any) => {
   });
 });
 
-app.delete('/api/tokens/:tokenId', requireAuth, async (req: any, res: any) => {
+app.delete('/api/tokens/:tokenId', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const targetId = String(req.params.tokenId || '').trim();
   if (!targetId) return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'tokenId required', req.requestId);
@@ -933,34 +1008,50 @@ app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
   const database = req.db;
   const name     = (typeof driveName === 'string' ? driveName.trim() : '') || 'TG Drive';
 
+  const userDoc = await database.collection('users').findOne({ _id: req.userId });
+  const linkedTgIds: string[] = Array.isArray(userDoc?.tgIds) ? userDoc.tgIds.map(String) : [];
+  if (linkedTgIds.length === 0) {
+    return res.status(403).json({ error: 'Link your Telegram account via /login in the Cloudyte bot first to prove channel ownership.' });
+  }
+
+  let canonicalChannelId = cleanChannelId;
   let isForum = false;
   let chatType = 'channel';
   try {
     const [admins, botInfo, chatInfo] = await Promise.all([
       bot!.telegram.getChatAdministrators(cleanChannelId),
       bot!.telegram.getMe(),
-      bot!.telegram.getChat(cleanChannelId).catch(() => null),
+      bot!.telegram.getChat(cleanChannelId),
     ]);
     const isBotAdmin = admins.some((a: any) => a.user.id === botInfo.id);
     if (!isBotAdmin) return res.status(400).json({ error: 'Bot is not an admin in this channel or group' });
-    if (chatInfo) {
-      isForum = Boolean((chatInfo as any).is_forum);
-      chatType = String((chatInfo as any).type || 'channel');
+    const isUserChannelAdmin = admins.some(
+      (a: any) => linkedTgIds.includes(String(a.user.id)) && (a.status === 'creator' || a.status === 'administrator')
+    );
+    if (!isUserChannelAdmin) {
+      return res.status(403).json({ error: 'Your linked Telegram account must be an admin or creator of this channel or group.' });
     }
+    canonicalChannelId = String((chatInfo as any).id);
+    isForum = Boolean((chatInfo as any).is_forum);
+    chatType = String((chatInfo as any).type || 'channel');
   } catch (e: any) {
-    return res.status(400).json({ error: `Cannot access channel/group: ${e.message}. Make sure the bot is an admin.` });
+    return res.status(400).json({ error: 'Cannot access channel/group. Make sure both you and the bot are admins.' });
   }
 
-  const existingAccount = await database.collection('accounts').findOne({ channelId: cleanChannelId, userId: { $ne: userId } });
+  const existingAccount = await database.collection('accounts').findOne({
+    accountType: 'tgdrive',
+    userId: { $ne: userId },
+    $or: [{ channelId: canonicalChannelId }, { canonicalChannelId }, { channelId: cleanChannelId }],
+  });
   if (existingAccount) return res.status(400).json({ error: 'This channel or group is already linked to another Cloudyte account.' });
 
   await database.collection('accounts').updateOne(
-    { userId, channelId: cleanChannelId, accountType: 'tgdrive' },
-    { $set: { userId, channelId: cleanChannelId, accountType: 'tgdrive', name, isForum, chatType, linkedAt: new Date().toISOString() } },
+    { userId, channelId: canonicalChannelId, accountType: 'tgdrive' },
+    { $set: { userId, channelId: canonicalChannelId, canonicalChannelId, accountType: 'tgdrive', name, isForum, chatType, linkedAt: new Date().toISOString() } },
     { upsert: true }
   );
 
-  const acc = await database.collection('accounts').findOne({ userId, channelId: cleanChannelId, accountType: 'tgdrive' });
+  const acc = await database.collection('accounts').findOne({ userId, channelId: canonicalChannelId, accountType: 'tgdrive' });
   const newAccountId = acc!._id;
 
   // Re-link orphaned files for this user & channel
@@ -974,8 +1065,8 @@ app.post('/api/tgdrive/register', requireAuth, async (req: any, res: any) => {
     { $set: { accountId: newAccountId } }
   );
 
-  clearTgChannelAccessCache(cleanChannelId);
-  res.json({ success: true, id: newAccountId.toString(), channelId: cleanChannelId, name, isForum, chatType });
+  clearTgChannelAccessCache(canonicalChannelId);
+  res.json({ success: true, id: newAccountId.toString(), channelId: canonicalChannelId, name, isForum, chatType });
 });
 
 // ─── TG Drive JSON Bulk Import (Forum Topics as Folders + Old Media Messages) ─
@@ -1239,7 +1330,6 @@ app.post('/api/tgdrive/:accountId/import', requireAuth, async (req: any, res: an
         userId: ownerUserId,
         messageId: msgId,
         ...(validTid ? { threadId: validTid } : {}),
-        shareId: nanoid(6),
         name: fileName,
         size: sizeNum,
         mimeType,
@@ -1285,7 +1375,7 @@ app.post('/api/tgdrive/:accountId/import', requireAuth, async (req: any, res: an
     });
   } catch (err: any) {
     console.error('TG Drive JSON import error:', err);
-    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err.message || 'Import failed', req.requestId);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Import failed', req.requestId);
   }
 });
 
@@ -1357,12 +1447,12 @@ app.get('/api/tgdrive/:accountId/export', requireAuth, async (req: any, res: any
     res.send(JSON.stringify(payload, null, 2));
   } catch (err: any) {
     console.error('TG Drive JSON export error:', err);
-    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err.message || 'Export failed', req.requestId);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Export failed', req.requestId);
   }
 });
 
 // ─── User settings ────────────────────────────────────────────────────────────
-app.post('/api/user/settings', requireAuth, async (req: any, res: any) => {
+app.post('/api/user/settings', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
   const { backupEnabled, backupAccId, isDefaultAccId } = req.body || {};
   const userId   = req.userId;
   const database = req.db;
@@ -1437,6 +1527,10 @@ app.get('/api/accounts', requireAuth, async (req: any, res: any) => {
     if (typeof userId === 'string' && userId.trim()) query.userId = userId.trim();
   } else {
     query.userId = req.userId;
+  }
+  if (req.tokenConfinement?.accountId) {
+    const confinedAcc = String(req.tokenConfinement.accountId);
+    query._id = ObjectId.isValid(confinedAcc) ? new ObjectId(confinedAcc) : confinedAcc;
   }
 
   const accounts = await database.collection('accounts').find(query).toArray();
@@ -1593,7 +1687,7 @@ app.get('/api/storage/summary', requireAuth, async (req: any, res: any) => {
       return res.json(aggregated);
     } catch (err: any) {
       console.error('All-accounts storage summary error:', err);
-      return res.status(500).json({ error: err.message });
+      return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to compute storage summary', req.requestId);
     }
   }
 
@@ -1607,7 +1701,7 @@ app.get('/api/storage/summary', requireAuth, async (req: any, res: any) => {
     return res.json(summary);
   } catch (err: any) {
     console.error('Storage summary error:', err);
-    return res.status(500).json({ error: err.message });
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to compute storage summary', req.requestId);
   }
 });
 
@@ -1917,8 +2011,8 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
     if (account.accountType === 'onedrive') {
       const c = await getOneDriveClient(account.tokens || account.credentials, account._id.toString());
       if (search) {
-        const cleanSearch = String(search).replace(/[\r\n\0]/g, '').replace(/'/g, "''");
-        const searchReq = c.api(`/me/drive/root/search(q='${cleanSearch}')`);
+        const encodedSearch = encodeOneDriveSearchTerm(search);
+        const searchReq = c.api(`/me/drive/root/search(q='${encodedSearch}')`);
         const r = typeof searchReq.top === 'function' ? await searchReq.top(200).get() : await searchReq.get();
         rawFiles = (r.value || []).map((f: any) => ({ id: f.id, name: f.name, mimeType: f.folder ? 'folder' : (f.file?.mimeType || ''), size: f.size, modifiedTime: f.lastModifiedDateTime, createdTime: f.createdDateTime, webViewLink: f.webUrl }));
       } else {
@@ -2062,7 +2156,7 @@ app.get('/api/files', requireAuth, async (req: any, res: any) => {
     return sendJsonWithEtag(req, res, files);
   } catch (err: any) {
     console.error('Files API error:', err);
-    res.status(500).json({ error: err.message });
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to list files', req.requestId);
   }
 });
 
@@ -2143,7 +2237,8 @@ app.delete('/api/files/:fileId', requireAuth, async (req: any, res: any) => {
     invalidateDriveCache(accountId as string);
     res.json({ success: true, trashed: true, fileId });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('File delete error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to delete file', req.requestId);
   }
 });
 
@@ -2173,7 +2268,8 @@ app.get('/api/trash', requireAuth, async (req: any, res: any) => {
     const items = await listTrashForAccount(database, account);
     return res.json(items);
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('List trash error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to load trash', req.requestId);
   }
 });
 
@@ -2223,7 +2319,8 @@ app.post('/api/trash/restore', requireAuth, async (req: any, res: any) => {
     invalidateDriveCache(String(account._id));
     return res.json({ success: true, restored: true, fileId });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('Restore trash item error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to restore file', req.requestId);
   }
 });
 
@@ -2284,7 +2381,8 @@ app.delete('/api/trash', requireAuth, async (req: any, res: any) => {
     }
     return res.json({ success: true, deletedCount });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message });
+    console.error('Empty trash error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to empty trash', req.requestId);
   }
 });
 
@@ -2338,7 +2436,8 @@ app.patch('/api/files/:fileId', requireAuth, async (req: any, res: any) => {
     invalidateDriveCache(accountId as string);
     res.json({ success: true });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Rename file error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to rename file', req.requestId);
   }
 });
 
@@ -2411,7 +2510,8 @@ app.post('/api/folders', requireAuth, async (req: any, res: any) => {
     invalidateDriveCache(accountId as string);
     res.json({ success: true, folder: createdFolder });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Create folder error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to create folder', req.requestId);
   }
 });
 
@@ -3144,6 +3244,9 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
 
     if (account.accountType === 'tgdrive') {
       if (!meta) return res.status(404).send('File not found');
+      if (!isSigned && !isFolderWithinConfinement(req, meta.folder || '')) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
 
       const tgSize = (meta.isNote === true && typeof meta.textContent === 'string')
         ? Buffer.byteLength(meta.textContent, 'utf8')
@@ -3157,12 +3260,11 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
       }
 
       const downloadName = meta.isEncrypted ? (meta.opaqueRemoteName || meta.name) : meta.name;
-      res.setHeader('Content-Disposition', buildSafeContentDisposition(dispositionType, downloadName));
+      const safeHeaders = resolveSafeDownloadHeaders(meta.mimeType, req.query.preview === '1', meta.isEncrypted === true);
+      res.setHeader('Content-Security-Policy', safeHeaders.cspHeader);
+      res.setHeader('Content-Disposition', buildSafeContentDisposition(safeHeaders.dispositionType, downloadName));
+      res.setHeader('Content-Type', safeHeaders.contentType);
       if (isHead) {
-        const resolvedHeadMime = meta.isEncrypted
-          ? 'application/octet-stream'
-          : (meta.mimeType === 'text/plain' ? 'text/plain; charset=utf-8' : (meta.mimeType || 'application/octet-stream'));
-        res.setHeader('Content-Type', resolvedHeadMime);
         const effectiveRange = shouldHonorRangeHeader(req.headers, etag) ? req.headers.range : undefined;
         const parsedRange = parseHttpByteRange(effectiveRange, tgSize);
         if (parsedRange.kind === 'invalid') {
@@ -3193,9 +3295,11 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
       const isEncrypted = meta?.isEncrypted === true;
       const downloadName = isEncrypted ? (meta.opaqueRemoteName || item.name) : item.name;
       const odEtag = (isEncrypted && meta?.encryptedChecksum) ? `"${meta.encryptedChecksum}"` : `"${account._id}-${fileId}-${totalSize}"`;
+      const safeHeaders = resolveSafeDownloadHeaders(item.file?.mimeType, req.query.preview === '1', isEncrypted);
       res.setHeader('ETag', odEtag);
-      res.setHeader('Content-Disposition', buildSafeContentDisposition(dispositionType, downloadName));
-      res.setHeader('Content-Type', isEncrypted ? 'application/octet-stream' : (item.file?.mimeType || 'application/octet-stream'));
+      res.setHeader('Content-Security-Policy', safeHeaders.cspHeader);
+      res.setHeader('Content-Disposition', buildSafeContentDisposition(safeHeaders.dispositionType, downloadName));
+      res.setHeader('Content-Type', safeHeaders.contentType);
 
       const effectiveRange = shouldHonorRangeHeader(req.headers, odEtag) ? req.headers.range : undefined;
       const parsedRange = parseHttpByteRange(effectiveRange, totalSize);
@@ -3255,9 +3359,11 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
     const isEncrypted = meta?.isEncrypted === true;
     const fileName = isEncrypted ? (meta.opaqueRemoteName || file.data.name || 'file') : (file.data.name || 'file');
     const gdEtag = (isEncrypted && meta?.encryptedChecksum) ? `"${meta.encryptedChecksum}"` : `"${account._id}-${fileId}-${totalSize}"`;
+    const safeHeaders = resolveSafeDownloadHeaders(file.data.mimeType, req.query.preview === '1', isEncrypted);
     res.setHeader('ETag', gdEtag);
-    res.setHeader('Content-Disposition', buildSafeContentDisposition(dispositionType, fileName));
-    res.setHeader('Content-Type', isEncrypted ? 'application/octet-stream' : (file.data.mimeType || 'application/octet-stream'));
+    res.setHeader('Content-Security-Policy', safeHeaders.cspHeader);
+    res.setHeader('Content-Disposition', buildSafeContentDisposition(safeHeaders.dispositionType, fileName));
+    res.setHeader('Content-Type', safeHeaders.contentType);
 
     const effectiveRange = shouldHonorRangeHeader(req.headers, gdEtag) ? req.headers.range : undefined;
     const parsedRange = parseHttpByteRange(effectiveRange, totalSize);
@@ -3314,7 +3420,7 @@ async function handleDownloadRequest(req: any, res: any, isHead = false) {
   } catch (err: any) {
     downloadSlot.release();
     console.error('Download error:', err);
-    if (!res.headersSent) res.status(500).send(err.message);
+    if (!res.headersSent) res.status(500).send('Download failed');
   }
 }
 
@@ -3396,12 +3502,19 @@ async function handleTicketDownload(req: any, res: any, isHead = false) {
   if (doc.singleUse && Number(doc.usedCount || 0) >= 1) {
     return apiError(res, 410, STANDARD_ERROR_CODES.CONFLICT, 'One-time download ticket has already been used', req.requestId);
   }
-  // Do not burn download tickets on HEAD metadata probes from browsers / download managers
+  // Atomically claim single-use tickets so concurrent requests cannot race past usedCount < 1
   if (!isHead) {
-    await database.collection('download_tickets').updateOne(
-      { _id: doc._id },
-      { $inc: { usedCount: 1 }, $set: { lastUsedAt: new Date() } }
+    const claimFilter: any = { _id: doc._id, revoked: { $ne: true } };
+    if (doc.singleUse) claimFilter.usedCount = { $lt: 1 };
+    const claimRes = await database.collection('download_tickets').findOneAndUpdate(
+      claimFilter,
+      { $inc: { usedCount: 1 }, $set: { lastUsedAt: new Date() } },
+      { returnDocument: 'after' }
     );
+    const claimed = claimRes && typeof claimRes === 'object' && 'value' in claimRes ? claimRes.value : claimRes;
+    if (!claimed) {
+      return apiError(res, 410, STANDARD_ERROR_CODES.CONFLICT, 'One-time download ticket has already been used', req.requestId);
+    }
   }
   req.db = database;
   req.params.accountId = String(doc.accountId);
@@ -3456,9 +3569,12 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
 
     if (account.accountType === 'tgdrive') {
       if (!meta) return res.status(404).json({ error: 'File not found' });
-      let { shareId } = meta;
+      if (!isFolderWithinConfinement(req, meta.folder || '')) {
+        return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+      }
+      let shareId = typeof meta.shareId === 'string' && meta.shareId.length >= 16 ? meta.shareId : '';
       if (!shareId) {
-        shareId = nanoid(6);
+        shareId = generateShareId();
         await database.collection('tg_files').updateOne({ _id: meta._id }, { $set: { shareId } });
       }
       await database.collection('shares').updateOne(
@@ -3488,7 +3604,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
       return res.json({ success: true, shareId, shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
     }
 
-    const shareId = nanoid(6);
+    const shareId = generateShareId();
     await database.collection('shares').insertOne({
       shareId,
       userId: userId ? String(userId) : null,
@@ -3506,7 +3622,8 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
     recordAuditEvent('share_created', { userId: userId ? String(userId) : null, accountId: String(account._id), fileId: String(fileId), shareId });
     res.json({ success: true, shareId, shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Share creation error:', err);
+    res.status(500).json({ error: 'Failed to create share link' });
   }
 });
 
@@ -3514,6 +3631,10 @@ app.get('/api/shares', requireAuth, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const query: any = { revoked: { $ne: true } };
   if (!req.isAdmin && req.userId) query.userId = String(req.userId);
+  if (req.tokenConfinement?.accountId) {
+    const confinedId = String(req.tokenConfinement.accountId);
+    query.accountId = ObjectId.isValid(confinedId) ? { $in: [new ObjectId(confinedId), confinedId] } : confinedId;
+  }
   const shares = await database.collection('shares').find(query).sort({ createdAt: -1 }).limit(100).toArray();
   res.json(shares.map((s: any) => ({
     shareId: s.shareId,
@@ -3538,7 +3659,7 @@ app.delete('/api/share/:shareId', requireAuth, async (req: any, res: any) => {
     return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Share not found', req.requestId);
   }
   const ownerId = share?.userId || tgMeta?.userId;
-  if (!req.isAdmin && ownerId && String(ownerId) !== String(req.userId || '')) {
+  if (!req.isAdmin && (!ownerId || String(ownerId) !== String(req.userId || ''))) {
     return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Access denied to this share', req.requestId);
   }
   if (share) {
@@ -3654,7 +3775,8 @@ app.post('/api/files/move', requireAuth, async (req: any, res: any) => {
     }
     res.status(400).json({ error: 'Unsupported account type' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Move file error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to move file', req.requestId);
   }
 });
 
@@ -3714,8 +3836,7 @@ app.post('/api/files/copy', requireAuth, async (req: any, res: any) => {
       newMeta.date = Math.floor(Date.now() / 1000);
       newMeta.createdAt = now;
       newMeta.updatedAt = now;
-      if (meta.isEncrypted) delete newMeta.shareId;
-      else newMeta.shareId = nanoid(6);
+      delete newMeta.shareId;
       
       if (!meta.isEncrypted && meta.folder === realTargetId) {
         newMeta.name = newMeta.name.replace(/(\.[^.]+)$|$/, ' - Copy$1');
@@ -3785,9 +3906,79 @@ app.post('/api/files/copy', requireAuth, async (req: any, res: any) => {
     }
     res.status(400).json({ error: 'Unsupported account type' });
   } catch (err: any) {
-    res.status(500).json({ error: err.message });
+    console.error('Copy file error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to copy file', req.requestId);
   }
 });
+
+// Short-lived in-memory resume window so legitimate Range continuations (bytes=512-)
+// after an already-counted bytes=0- download don't double-count, while blocking cold Range: bytes=1- bypasses.
+const shareResumeGrants = new Map<string, number>();
+const SHARE_RESUME_WINDOW_MS = 5 * 60 * 1000;
+
+function hasActiveShareResumeGrant(shareId: string, clientIp: string): boolean {
+  const key = `${shareId}:${clientIp}`;
+  const exp = shareResumeGrants.get(key);
+  if (!exp) return false;
+  if (Date.now() > exp) {
+    shareResumeGrants.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function grantShareResumeWindow(shareId: string, clientIp: string): void {
+  if (shareResumeGrants.size > 5000) {
+    const now = Date.now();
+    for (const [k, exp] of shareResumeGrants.entries()) {
+      if (now > exp) shareResumeGrants.delete(k);
+    }
+  }
+  shareResumeGrants.set(`${shareId}:${clientIp}`, Date.now() + SHARE_RESUME_WINDOW_MS);
+}
+
+const sharePinThrottle = new Map<string, { count: number; resetAt: number }>();
+const SHARE_PIN_MAX_FAILURES = 10;
+const SHARE_PIN_WINDOW_MS = 15 * 60 * 1000;
+
+function getSharePinCookieName(shareId: string): string {
+  return `cloudyte_spin_${shareId}`;
+}
+
+function getSharePinVersionTag(pin: string): string {
+  return crypto.createHash('sha256').update(String(pin)).digest('base64url').slice(0, 24);
+}
+
+function checkSharePinThrottle(shareId: string, ip: string): { allowed: boolean; retryAfterSec: number } {
+  const now = Date.now();
+  const key = `${shareId}:${ip}`;
+  const entry = sharePinThrottle.get(key);
+  if (!entry || entry.resetAt <= now) return { allowed: true, retryAfterSec: 0 };
+  if (entry.count >= SHARE_PIN_MAX_FAILURES) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.resetAt - now) / 1000)) };
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordSharePinResult(shareId: string, ip: string, ok: boolean): void {
+  const key = `${shareId}:${ip}`;
+  if (ok) {
+    sharePinThrottle.delete(key);
+    return;
+  }
+  const now = Date.now();
+  const entry = sharePinThrottle.get(key);
+  if (!entry || entry.resetAt <= now) {
+    sharePinThrottle.set(key, { count: 1, resetAt: now + SHARE_PIN_WINDOW_MS });
+  } else {
+    entry.count += 1;
+  }
+  if (sharePinThrottle.size > 5000) {
+    for (const [k, v] of sharePinThrottle.entries()) {
+      if (v.resetAt <= now) sharePinThrottle.delete(k);
+    }
+  }
+}
 
 // ─── 7-Point Public Share Validation Helper ──────────────────────────────────
 async function validatePublicShareState(
@@ -3804,53 +3995,88 @@ async function validatePublicShareState(
   code?: string;
   message?: string;
   isJsonError?: boolean;
+  pinRequired?: boolean;
+  retryAfterSec?: number;
 }> {
+  // Require an explicit active share record in `shares`; never expose files solely from `tg_files.shareId`
   const share = await database.collection('shares').findOne({ shareId });
-  const tgMeta = await database.collection('tg_files').findOne({ shareId });
-
-  // 1. Share exists
-  if (!share && !tgMeta) {
+  if (!share) {
     return { ok: false, status: 404, message: 'Share link expired or invalid' };
   }
 
   // 2. Share is active (not revoked / disabled)
-  if (share && (share.revoked === true || share.active === false)) {
+  if (share.revoked === true || share.active === false) {
     return { ok: false, status: 410, message: 'Share link has been revoked' };
   }
 
   // 3. Share is not expired & within maxDownloads limit
-  if (share?.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) {
+  if (share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) {
     return { ok: false, status: 410, message: 'Share link has expired' };
   }
-  if (requireDownloadPermission && share?.maxDownloads && Number(share.downloadCount || 0) >= Number(share.maxDownloads)) {
-    return { ok: false, status: 410, message: 'Share download limit reached' };
+  if (requireDownloadPermission && share.maxDownloads && Number(share.downloadCount || 0) >= Number(share.maxDownloads)) {
+    const clientIp = getClientIp(req);
+    const hasRangeHeader = typeof req.headers?.range === 'string' && /^bytes=[1-9]\d*-/i.test(req.headers.range.trim());
+    if (!(hasRangeHeader && hasActiveShareResumeGrant(shareId, clientIp))) {
+      return { ok: false, status: 410, message: 'Share download limit reached' };
+    }
   }
 
-  // Optional PIN check if share has a PIN configured
-  if (share?.pin) {
-    const suppliedPin = typeof req.query?.pin === 'string'
-      ? req.query.pin.trim()
-      : (typeof req.headers?.['x-share-pin'] === 'string' ? req.headers['x-share-pin'].trim() : '');
-    if (suppliedPin !== String(share.pin)) {
-      return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Valid share PIN required', isJsonError: true };
+  // Optional PIN check if share has a PIN configured (signed HttpOnly cookie or X-Share-Pin header; never query string)
+  if (share.pin) {
+    const pinTag = getSharePinVersionTag(String(share.pin));
+    const unlockCookie = getCookieValue(req, getSharePinCookieName(shareId));
+    const hasValidCookie = verifySignedScopedToken(unlockCookie, 'share_pin', shareId, pinTag);
+    if (!hasValidCookie) {
+      const suppliedPin = typeof req.headers?.['x-share-pin'] === 'string' ? req.headers['x-share-pin'].trim() : '';
+      if (!suppliedPin) {
+        return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Valid share PIN required', isJsonError: true, pinRequired: true };
+      }
+      const clientIp = getClientIp(req);
+      const throttle = checkSharePinThrottle(shareId, clientIp);
+      if (!throttle.allowed) {
+        return {
+          ok: false,
+          status: 429,
+          code: STANDARD_ERROR_CODES.RATE_LIMITED,
+          message: 'Too many failed PIN attempts. Try again later.',
+          isJsonError: true,
+          retryAfterSec: throttle.retryAfterSec,
+        };
+      }
+      const matched = timingSafeEqualStrings(suppliedPin, String(share.pin));
+      recordSharePinResult(shareId, clientIp, matched);
+      if (!matched) {
+        return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Valid share PIN required', isJsonError: true, pinRequired: true };
+      }
     }
   }
 
   // 4. Share permissions allow download
-  if (requireDownloadPermission && share && share.allowDownload === false) {
+  if (requireDownloadPermission && share.allowDownload === false) {
     return { ok: false, status: 403, code: STANDARD_ERROR_CODES.FORBIDDEN, message: 'Downloads are disabled for this share', isJsonError: true };
   }
 
-  // 5. File is not trashed (for TG Drive metadata)
-  if (tgMeta && tgMeta.trashed === true) {
-    return { ok: false, status: 404, message: 'Shared file has been moved to trash' };
-  }
-
-  // 6. Account exists and is active
-  const accountId = tgMeta ? tgMeta.accountId : share.accountId;
-  const account = await database.collection('accounts').findOne({ _id: accountId });
+  // 5. Account exists and is active
+  const account = await database.collection('accounts').findOne({ _id: share.accountId });
   if (!account || account.disabled === true || account.status === 'disabled') {
     return { ok: false, status: 404, message: 'Account disconnected or disabled' };
+  }
+
+  // 6. Look up TG Drive metadata if applicable and verify not trashed
+  let tgMeta: any = null;
+  if (account.accountType === 'tgdrive') {
+    if (ObjectId.isValid(String(share.fileId))) {
+      tgMeta = await database.collection('tg_files').findOne({ _id: new ObjectId(String(share.fileId)), accountId: account._id });
+    }
+    if (!tgMeta) {
+      tgMeta = await database.collection('tg_files').findOne({ shareId, accountId: account._id });
+    }
+    if (!tgMeta) {
+      return { ok: false, status: 404, message: 'Shared file no longer exists' };
+    }
+    if (tgMeta.trashed === true) {
+      return { ok: false, status: 404, message: 'Shared file has been moved to trash' };
+    }
   }
 
   return { ok: true, share, tgMeta, account };
@@ -3868,6 +4094,7 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
   try {
     const check = await validatePublicShareState(database, shareId, req, true);
     if (!check.ok) {
+      if (check.retryAfterSec) res.setHeader('Retry-After', String(check.retryAfterSec));
       recordAuditEvent('public_share_denied', { shareId, reason: check.message, status: check.status, ip: getClientIp(req) });
       if (check.isJsonError) {
         return apiError(res, check.status, check.code || STANDARD_ERROR_CODES.FORBIDDEN, check.message, req.requestId);
@@ -3876,12 +4103,34 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
     }
 
     const { share, tgMeta, account } = check;
+    const clientIp = getClientIp(req);
     res.setHeader('Accept-Ranges', 'bytes');
     res.setHeader('X-Accel-Buffering', 'no');
     res.setHeader('Cache-Control', 'private, no-cache, no-transform');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
 
-    const shouldCountDownload = (parsedRange: ReturnType<typeof parseHttpByteRange>) =>
-      !isHead && (parsedRange.kind === 'none' || (parsedRange.kind === 'range' && parsedRange.start === 0));
+    // Atomically charge downloadCount unless this is an active continuation of an already-counted download
+    const claimPublicDownload = async (parsedRange: ReturnType<typeof parseHttpByteRange>): Promise<boolean> => {
+      if (isHead || !share) return true;
+      const isOffsetContinuation = parsedRange.kind === 'range' && parsedRange.start > 0;
+      if (isOffsetContinuation && hasActiveShareResumeGrant(shareId, clientIp)) {
+        return true;
+      }
+      const maxDl = share.maxDownloads ? Number(share.maxDownloads) : 0;
+      const filter: any = { _id: share._id, revoked: { $ne: true }, active: { $ne: false } };
+      if (maxDl > 0) filter.downloadCount = { $lt: maxDl };
+      const updateRes = await database.collection('shares').findOneAndUpdate(
+        filter,
+        { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } },
+        { returnDocument: 'after' }
+      );
+      const updated = updateRes && typeof updateRes === 'object' && 'value' in updateRes ? updateRes.value : updateRes;
+      if (!updated) return false;
+      if (parsedRange.kind === 'none' || (parsedRange.kind === 'range' && parsedRange.start === 0)) {
+        grantShareResumeWindow(shareId, clientIp);
+      }
+      return true;
+    };
 
     // Check TG Drive files first
     if (tgMeta) {
@@ -3890,9 +4139,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
       }
       const tgSize = Number(tgMeta.size || 0);
       const etag = `"${tgMeta._id}-${tgSize}"`;
+      const safeHeaders = resolveSafeDownloadHeaders(tgMeta.mimeType, false, false);
       res.setHeader('ETag', etag);
       res.setHeader('Content-Disposition', buildSafeContentDisposition('attachment', tgMeta.name));
-      res.setHeader('Content-Type', tgMeta.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Type', safeHeaders.contentType);
       const effectiveRange = shouldHonorRangeHeader(req.headers, etag) ? req.headers.range : undefined;
       const parsedRange = parseHttpByteRange(effectiveRange, tgSize);
       if (parsedRange.kind === 'invalid') {
@@ -3908,10 +4158,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
         if (tgSize > 0) res.setHeader('Content-Length', String(tgSize));
         return res.status(200).end();
       }
-      if (share && shouldCountDownload(parsedRange)) {
-        await database.collection('shares').updateOne({ _id: share._id }, { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } });
+      if (!(await claimPublicDownload(parsedRange))) {
+        return res.status(410).send('Share download limit reached');
       }
-      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(tgMeta._id), ip: getClientIp(req) });
+      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(tgMeta._id), ip: clientIp });
       await tgStreamFile(tgMeta.messageId, account.channelId, req, res, tgMeta);
       return;
     }
@@ -3926,38 +4176,6 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
       return res.status(404).send('Shared file has been moved to trash');
     }
 
-    if (account.accountType === 'tgdrive') {
-      if (!ObjectId.isValid(String(share.fileId))) return res.status(404).send('File not found');
-      const tgDoc = await database.collection('tg_files').findOne({ _id: new ObjectId(String(share.fileId)), accountId: account._id });
-      if (!tgDoc || tgDoc.trashed === true) return res.status(404).send('Shared file no longer exists');
-      const tgSize = Number(tgDoc.size || 0);
-      const etag = `"${tgDoc._id}-${tgSize}"`;
-      res.setHeader('ETag', etag);
-      res.setHeader('Content-Disposition', buildSafeContentDisposition('attachment', tgDoc.name));
-      res.setHeader('Content-Type', tgDoc.mimeType || 'application/octet-stream');
-      const effectiveRange = shouldHonorRangeHeader(req.headers, etag) ? req.headers.range : undefined;
-      const parsedRange = parseHttpByteRange(effectiveRange, tgSize);
-      if (parsedRange.kind === 'invalid') {
-        res.setHeader('Content-Range', `bytes */${tgSize}`);
-        return res.status(416).end();
-      }
-      if (isHead) {
-        if (parsedRange.kind === 'range') {
-          res.setHeader('Content-Range', `bytes ${parsedRange.start}-${parsedRange.end}/${tgSize}`);
-          res.setHeader('Content-Length', String(parsedRange.length));
-          return res.status(206).end();
-        }
-        if (tgSize > 0) res.setHeader('Content-Length', String(tgSize));
-        return res.status(200).end();
-      }
-      if (shouldCountDownload(parsedRange)) {
-        await database.collection('shares').updateOne({ _id: share._id }, { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } });
-      }
-      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(tgDoc._id), ip: getClientIp(req) });
-      await tgStreamFile(tgDoc.messageId, account.channelId, req, res, tgDoc);
-      return;
-    }
-
     if (account.accountType === 'onedrive') {
       const c    = await getOneDriveClient(account.tokens || account.credentials, account._id.toString());
       const item = await c.api(`/me/drive/items/${share.fileId}`).get();
@@ -3966,9 +4184,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
       if (!dlUrl) return res.status(404).send('Download link not available');
       const totalSize = Number(item.size || 0);
       const etag = `"${account._id}-${share.fileId}-${totalSize}"`;
+      const safeHeaders = resolveSafeDownloadHeaders(item.file?.mimeType, false, false);
       res.setHeader('ETag', etag);
       res.setHeader('Content-Disposition', buildSafeContentDisposition('attachment', item.name));
-      res.setHeader('Content-Type', item.file?.mimeType || 'application/octet-stream');
+      res.setHeader('Content-Type', safeHeaders.contentType);
       const effectiveRange = shouldHonorRangeHeader(req.headers, etag) ? req.headers.range : undefined;
       const parsedRange = parseHttpByteRange(effectiveRange, totalSize);
       if (parsedRange.kind === 'invalid') {
@@ -3984,10 +4203,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
         if (totalSize > 0) res.setHeader('Content-Length', String(totalSize));
         return res.status(200).end();
       }
-      if (shouldCountDownload(parsedRange)) {
-        await database.collection('shares').updateOne({ _id: share._id }, { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } });
+      if (!(await claimPublicDownload(parsedRange))) {
+        return res.status(410).send('Share download limit reached');
       }
-      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: getClientIp(req) });
+      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: clientIp });
       const upstreamHeaders: Record<string, string> = { 'Accept-Encoding': 'identity' };
       if (parsedRange.kind === 'range') upstreamHeaders.Range = parsedRange.header;
       const r = await axios.get(dlUrl, {
@@ -4020,9 +4239,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
     const totalSize = Number(file.data.size || 0);
     const etag = `"${account._id}-${share.fileId}-${totalSize}"`;
     const fileName = file.data.name || 'file';
+    const safeHeaders = resolveSafeDownloadHeaders(file.data.mimeType, false, false);
     res.setHeader('ETag', etag);
     res.setHeader('Content-Disposition', buildSafeContentDisposition('attachment', fileName));
-    res.setHeader('Content-Type', file.data.mimeType || 'application/octet-stream');
+    res.setHeader('Content-Type', safeHeaders.contentType);
     const effectiveRange = shouldHonorRangeHeader(req.headers, etag) ? req.headers.range : undefined;
     const parsedRange = parseHttpByteRange(effectiveRange, totalSize);
     if (parsedRange.kind === 'invalid') {
@@ -4038,10 +4258,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
       if (totalSize > 0) res.setHeader('Content-Length', String(totalSize));
       return res.status(200).end();
     }
-    if (shouldCountDownload(parsedRange)) {
-      await database.collection('shares').updateOne({ _id: share._id }, { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } });
+    if (!(await claimPublicDownload(parsedRange))) {
+      return res.status(410).send('Share download limit reached');
     }
-    recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: getClientIp(req) });
+    recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: String(share.fileId), ip: clientIp });
     const gdHeaders: Record<string, string> = { 'Accept-Encoding': 'identity' };
     if (parsedRange.kind === 'range') gdHeaders.Range = parsedRange.header;
     const response = await drive.files.get(
@@ -4075,6 +4295,78 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
 app.head('/api/public/download/:shareId', (req: any, res: any) => handlePublicDownloadRequest(req, res, true));
 app.get('/api/public/download/:shareId', (req: any, res: any) => handlePublicDownloadRequest(req, res, false));
 
+// ─── Public share PIN unlock (sets signed HttpOnly unlock cookie) ─────────────
+app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb' }), async (req: any, res: any) => {
+  const { shareId } = req.params;
+  const database    = db || await connectToMongo();
+  const wantsJson   = Boolean(req.is('application/json') || String(req.headers?.accept || '').includes('application/json'));
+
+  if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
+    return wantsJson
+      ? apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid share link', req.requestId)
+      : res.status(400).send('Invalid share link');
+  }
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
+
+  try {
+    const share = await database.collection('shares').findOne({ shareId });
+    if (!share) {
+      return wantsJson
+        ? apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Share link expired or invalid', req.requestId)
+        : res.status(404).send('Share link expired or invalid');
+    }
+    if (share.revoked === true || share.active === false) {
+      return wantsJson
+        ? apiError(res, 410, STANDARD_ERROR_CODES.NOT_FOUND, 'Share link has been revoked', req.requestId)
+        : res.status(410).send('Share link has been revoked');
+    }
+    if (share.expiresAt && new Date(share.expiresAt).getTime() <= Date.now()) {
+      return wantsJson
+        ? apiError(res, 410, STANDARD_ERROR_CODES.NOT_FOUND, 'Share link has expired', req.requestId)
+        : res.status(410).send('Share link has expired');
+    }
+    if (!share.pin) {
+      return wantsJson ? res.json({ success: true }) : res.redirect(303, `/s/${encodeURIComponent(shareId)}`);
+    }
+
+    const clientIp = getClientIp(req);
+    const throttle = checkSharePinThrottle(shareId, clientIp);
+    if (!throttle.allowed) {
+      res.setHeader('Retry-After', String(throttle.retryAfterSec));
+      return wantsJson
+        ? apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed PIN attempts. Try again later.', req.requestId, true)
+        : res.status(429).type('html').send(buildSharePinFormPage(shareId, 'Too many failed attempts. Please wait before trying again.'));
+    }
+
+    const suppliedPin = typeof req.body?.pin === 'string'
+      ? req.body.pin.trim()
+      : (typeof req.headers?.['x-share-pin'] === 'string' ? req.headers['x-share-pin'].trim() : '');
+    const matched = Boolean(suppliedPin) && timingSafeEqualStrings(suppliedPin, String(share.pin));
+    recordSharePinResult(shareId, clientIp, matched);
+    if (!matched) {
+      recordAuditEvent('public_share_denied', { shareId, reason: 'Invalid share PIN', status: 403, ip: clientIp });
+      return wantsJson
+        ? apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Valid share PIN required', req.requestId)
+        : res.status(403).type('html').send(buildSharePinFormPage(shareId, 'Incorrect PIN. Please try again.'));
+    }
+
+    const pinTag = getSharePinVersionTag(String(share.pin));
+    const unlockTtlSec = 3600;
+    const signedToken = createSignedScopedToken('share_pin', shareId, pinTag, unlockTtlSec);
+    setHttpOnlyCookie(req, res, getSharePinCookieName(shareId), signedToken, unlockTtlSec, '/');
+
+    if (wantsJson) {
+      return res.json({ success: true });
+    }
+    return res.redirect(303, `/s/${encodeURIComponent(shareId)}`);
+  } catch (err: any) {
+    console.error('Public share unlock error:', err);
+    return wantsJson
+      ? apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to unlock shared file', req.requestId)
+      : res.status(500).send('Failed to unlock shared file');
+  }
+});
+
 // ─── Public share page (7-point validation) ───────────────────────────────────
 app.get('/s/:shareId', async (req: any, res: any) => {
   const { shareId } = req.params;
@@ -4083,11 +4375,17 @@ app.get('/s/:shareId', async (req: any, res: any) => {
   if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
     return res.status(400).send('Invalid share link');
   }
-  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline' https://cdn.tailwindcss.com; script-src https://cdn.tailwindcss.com; img-src 'self' https: data:; frame-ancestors 'none'; base-uri 'none'");
+  res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'");
 
   try {
     const check = await validatePublicShareState(database, shareId, req, false);
     if (!check.ok) {
+      if (check.retryAfterSec) res.setHeader('Retry-After', String(check.retryAfterSec));
+      const acceptHeader = String(req.headers?.accept || '');
+      const wantsHtml = acceptHeader.includes('text/html') && !acceptHeader.includes('application/json');
+      if (check.pinRequired && wantsHtml) {
+        return res.status(403).type('html').send(buildSharePinFormPage(shareId));
+      }
       if (check.isJsonError) {
         return apiError(res, check.status, check.code || STANDARD_ERROR_CODES.FORBIDDEN, check.message, req.requestId);
       }
@@ -4100,9 +4398,7 @@ app.get('/s/:shareId', async (req: any, res: any) => {
         return apiError(res, 409, 'ENCRYPTED_SHARE_UNSUPPORTED', 'Encrypted file sharing is not supported', req.requestId);
       }
       const sizeMB = tgMeta.size ? (Number(tgMeta.size) / (1024 ** 2)).toFixed(2) + ' MB' : 'Unknown size';
-      const isMedia = tgMeta.mimeType?.startsWith('image/') || tgMeta.mimeType?.startsWith('video/');
-      const thumb = isMedia ? `/api/thumb/${tgMeta.accountId}/${tgMeta._id}?s=256` : null;
-      return res.send(buildSharePage(tgMeta.name, sizeMB, tgMeta.mimeType || '', thumb, shareId, true));
+      return res.send(buildSharePage(tgMeta.name, sizeMB, tgMeta.mimeType || '', null, shareId, true));
     }
 
     if (!share || !isSafeProviderItemId(String(share.fileId))) return res.status(400).send('Invalid shared file');
@@ -4113,16 +4409,6 @@ app.get('/s/:shareId', async (req: any, res: any) => {
     }
     if (meta?.trashed === true) {
       return res.status(404).send('File no longer exists');
-    }
-
-    if (account.accountType === 'tgdrive') {
-      if (!ObjectId.isValid(String(share.fileId))) return res.status(404).send('Share link expired or invalid');
-      const tgDoc = await database.collection('tg_files').findOne({ _id: new ObjectId(String(share.fileId)), accountId: account._id, trashed: { $ne: true } });
-      if (!tgDoc) return res.status(404).send('File no longer exists');
-      const sizeMB = tgDoc.size ? (Number(tgDoc.size) / (1024 ** 2)).toFixed(2) + ' MB' : 'Unknown size';
-      const isMedia = tgDoc.mimeType?.startsWith('image/') || tgDoc.mimeType?.startsWith('video/');
-      const thumb = isMedia ? `/api/thumb/${tgDoc.accountId}/${tgDoc._id}?s=256` : null;
-      return res.send(buildSharePage(tgDoc.name, sizeMB, tgDoc.mimeType || '', thumb, shareId, true));
     }
 
     if (account.accountType === 'onedrive') {
@@ -4156,7 +4442,6 @@ const escapeHTML = (str: string) => {
 
 function sanitizeThumbUrl(thumb: string | null): string | null {
   if (!thumb || typeof thumb !== 'string') return null;
-  if (thumb.startsWith('/api/thumb/')) return thumb;
   try {
     const parsed = new URL(thumb);
     return parsed.protocol === 'https:' ? thumb : null;
@@ -4171,20 +4456,77 @@ function buildSharePage(name: string, size: string, mimeType: string, thumb: str
   const icon = isTg
     ? `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="white"><path d="m20.303 2.38-18 7a.5.5 0 0 0 .076.953l4.382.972 1.818 5.454a.5.5 0 0 0 .844.157l2.425-2.888 4.854 3.56a.5.5 0 0 0 .784-.288L21 2.9a.5.5 0 0 0-.697-.52zm-1.19 1.71-9.452 9.2-2.113-6.337L19.113 4.09z"/></svg>`
     : `<svg xmlns="http://www.w3.org/2000/svg" width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="2"><path d="M17.5 19.5h-11a3 3 0 0 1-3-3V6.5a3 3 0 0 1 3-3h11a3 3 0 0 1 3 3v10a3 3 0 0 1-3 3Z"/><path d="M7.5 11h9"/><path d="M7.5 15h9"/><path d="M7.5 7h9"/></svg>`;
-  return `
-    <html>
-      <head><title>${escapeHTML(name)} - Cloudyte Share</title><meta name="viewport" content="width=device-width, initial-scale=1"><script src="https://cdn.tailwindcss.com"></script></head>
-      <body class="bg-slate-950 text-white flex items-center justify-center min-h-screen p-6 font-sans">
-        <div class="max-w-lg w-full bg-slate-900 border border-slate-800 p-8 rounded-3xl shadow-2xl text-center space-y-6">
-          <div class="w-20 h-20 bg-indigo-600 rounded-2xl flex items-center justify-center mx-auto shadow-lg shadow-indigo-500/20">${icon}</div>
+  return `<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <title>${escapeHTML(name)} - Cloudyte Share</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <style>
+          *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+          body { background: #020617; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; }
+          .card { max-width: 512px; width: 100%; background: #0f172a; border: 1px solid #1e293b; padding: 32px; border-radius: 24px; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.6); text-align: center; display: flex; flex-direction: column; gap: 24px; }
+          .icon { width: 80px; height: 80px; background: #4f46e5; border-radius: 16px; display: flex; align-items: center; justify-content: center; margin: 0 auto; box-shadow: 0 10px 25px rgba(79,70,229,0.25); }
+          h1 { font-size: 24px; font-weight: 800; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .meta { color: #64748b; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; font-size: 10px; margin-top: 8px; }
+          .badge { color: #818cf8; font-size: 10px; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; margin-top: 6px; }
+          .thumb { border-radius: 12px; width: 100%; aspect-ratio: 16 / 9; object-fit: cover; border: 1px solid #1e293b; }
+          .btn { display: block; width: 100%; background: #ffffff; color: #020617; padding: 16px; border-radius: 16px; font-weight: 800; font-size: 16px; text-decoration: none; transition: background 0.15s ease; }
+          .btn:hover { background: #e2e8f0; }
+          .footer { font-size: 10px; color: #475569; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <div class="icon">${icon}</div>
           <div>
-            <h1 class="text-2xl font-black truncate" title="${escapeHTML(name)}">${escapeHTML(name)}</h1>
-            <p class="text-slate-500 font-bold uppercase tracking-widest text-[10px] mt-2">${escapeHTML(size)} • ${escapeHTML(mimeType || 'file')}</p>
-            ${isTg ? '<p class="text-indigo-400 text-[10px] font-bold uppercase tracking-widest mt-1">📡 Telegram Storage</p>' : ''}
+            <h1 title="${escapeHTML(name)}">${escapeHTML(name)}</h1>
+            <p class="meta">${escapeHTML(size)} &bull; ${escapeHTML(mimeType || 'file')}</p>
+            ${isTg ? '<p class="badge">Telegram Storage</p>' : ''}
           </div>
-          ${safeThumb ? `<img src="${escapeHTML(safeThumb)}" class="rounded-xl w-full aspect-video object-cover border border-slate-800" referrerPolicy="no-referrer" />` : ''}
-          <a href="/api/public/download/${escapeHTML(safeShareId)}" class="block w-full bg-white text-black py-4 rounded-2xl font-black text-lg hover:bg-slate-100 transition-all active:scale-[0.98]">Download File</a>
-          <p class="text-[10px] text-slate-600 font-bold uppercase tracking-widest">Shared via Cloudyte</p>
+          ${safeThumb ? `<img src="${escapeHTML(safeThumb)}" class="thumb" referrerpolicy="no-referrer" alt="${escapeHTML(name)}" />` : ''}
+          <a href="/api/public/download/${escapeHTML(safeShareId)}" class="btn">Download File</a>
+          <p class="footer">Shared via Cloudyte</p>
+        </div>
+      </body>
+    </html>`;
+}
+
+function buildSharePinFormPage(shareId: string, errorMessage?: string) {
+  const safeShareId = encodeURIComponent(shareId);
+  return `<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <title>Protected Share - Cloudyte</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <style>
+          *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+          body { background: #020617; color: #ffffff; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; display: flex; align-items: center; justify-content: center; min-height: 100vh; padding: 24px; }
+          .card { max-width: 420px; width: 100%; background: #0f172a; border: 1px solid #1e293b; padding: 32px; border-radius: 24px; box-shadow: 0 25px 50px -12px rgba(0,0,0,0.6); text-align: center; display: flex; flex-direction: column; gap: 20px; }
+          h1 { font-size: 20px; font-weight: 800; }
+          .sub { color: #94a3b8; font-size: 13px; line-height: 1.5; }
+          .err { background: rgba(244,63,94,0.12); border: 1px solid rgba(244,63,94,0.35); color: #fda4af; border-radius: 12px; padding: 10px 12px; font-size: 12px; font-weight: 600; }
+          form { display: flex; flex-direction: column; gap: 12px; }
+          input { width: 100%; background: #020617; border: 1px solid #334155; color: #ffffff; border-radius: 14px; padding: 14px 16px; font-size: 15px; outline: none; }
+          input:focus { border-color: #6366f1; }
+          button { width: 100%; background: #ffffff; color: #020617; border: none; padding: 14px; border-radius: 14px; font-weight: 800; font-size: 15px; cursor: pointer; }
+          button:hover { background: #e2e8f0; }
+          .footer { font-size: 10px; color: #475569; font-weight: 700; text-transform: uppercase; letter-spacing: 0.1em; }
+        </style>
+      </head>
+      <body>
+        <div class="card">
+          <div>
+            <h1>PIN Required</h1>
+            <p class="sub">Enter the share PIN to access this file.</p>
+          </div>
+          ${errorMessage ? `<div class="err">${escapeHTML(errorMessage)}</div>` : ''}
+          <form method="POST" action="/s/${escapeHTML(safeShareId)}/unlock">
+            <input type="password" name="pin" autocomplete="one-time-code" placeholder="Enter PIN" required autofocus />
+            <button type="submit">Unlock File</button>
+          </form>
+          <p class="footer">Shared via Cloudyte</p>
         </div>
       </body>
     </html>`;
@@ -4311,7 +4653,15 @@ app.post('/api/backups/batch', requireAuth, async (req: any, res: any) => {
     runJobWorker().catch(() => {});
     return res.status(202).json({ success: true, async: true, jobId: job._id, status: job.status });
   } catch (err: any) {
-    return apiError(res, err.status || 500, err.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err.message || 'Failed to enqueue batch backup', req.requestId);
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('Batch backup enqueue error:', err);
+    return apiError(
+      res,
+      status,
+      err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
+      status >= 500 ? 'Failed to enqueue batch backup' : (err?.message || 'Failed to enqueue batch backup'),
+      req.requestId
+    );
   }
 });
 
@@ -4406,7 +4756,15 @@ app.post('/api/backups/:jobId/restore', requireAuth, async (req: any, res: any) 
       conflictStrategy,
     });
   } catch (err: any) {
-    return apiError(res, err.status || 500, err.code || STANDARD_ERROR_CODES.INTERNAL_ERROR, err.message || 'Failed to enqueue restore job', req.requestId);
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('Restore job enqueue error:', err);
+    return apiError(
+      res,
+      status,
+      err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
+      status >= 500 ? 'Failed to enqueue restore job' : (err?.message || 'Failed to enqueue restore job'),
+      req.requestId
+    );
   }
 });
 
@@ -4426,6 +4784,13 @@ app.get('/api/accounts/:accountId/manifest', requireAuth, async (req: any, res: 
       return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
     }
     cleanFolderId = folderCheck.folderId === 'root' ? '' : folderCheck.folderId;
+  }
+  if (req.tokenConfinement?.rootFolderId) {
+    if (!cleanFolderId) {
+      cleanFolderId = String(req.tokenConfinement.rootFolderId);
+    } else if (!isFolderWithinConfinement(req, cleanFolderId)) {
+      return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+    }
   }
 
   const parsedLimit = parseInt(String(req.query.maxFiles || '25000'), 10);
@@ -4528,7 +4893,10 @@ app.post('/api/transfers/drive', requireAuth, async (req: any, res: any) => {
   }
 });
 
-app.get('/api/jobs/health', requireAuth, async (req: any, res: any) => {
+app.get('/api/jobs/health', requireAuth, requireInteractiveSession, async (req: any, res: any) => {
+  if (!req.isAdmin) {
+    return apiError(res, 403, STANDARD_ERROR_CODES.FORBIDDEN, 'Admin access required', req.requestId);
+  }
   const database = req.db || db || await connectToMongo();
   const [queued, running, failed, deadLettered] = await Promise.all([
     database.collection('jobs').countDocuments({ status: 'queued' }),
@@ -4608,12 +4976,30 @@ app.post('/api/jobs/:jobId/cancel', requireAuth, async (req: any, res: any) => {
   res.json(publicJob(updated || { ...existing, status: 'cancelled', stage: 'cancelled' }));
 });
 
+const activeJobStreamsByUser = new Map<string, number>();
+const MAX_CONCURRENT_JOB_STREAMS_PER_USER = 5;
+
 app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
   const database = req.db || db || await connectToMongo();
   const query: any = { _id: req.params.jobId };
   if (!req.isAdmin && req.userId) query['payload.userId'] = String(req.userId);
   const initialJob = await database.collection('jobs').findOne(query);
   if (!initialJob) return apiError(res, 404, 'JOB_NOT_FOUND', 'Job not found', req.requestId);
+
+  const streamKey = String(req.userId || getClientIp(req) || 'anon');
+  const currentStreams = activeJobStreamsByUser.get(streamKey) || 0;
+  if (currentStreams >= MAX_CONCURRENT_JOB_STREAMS_PER_USER) {
+    return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many concurrent job streams', req.requestId, true);
+  }
+  activeJobStreamsByUser.set(streamKey, currentStreams + 1);
+  let streamReleased = false;
+  const releaseStream = () => {
+    if (streamReleased) return;
+    streamReleased = true;
+    const next = (activeJobStreamsByUser.get(streamKey) || 1) - 1;
+    if (next <= 0) activeJobStreamsByUser.delete(streamKey);
+    else activeJobStreamsByUser.set(streamKey, next);
+  };
 
   res.setHeader('Content-Type', 'text/event-stream');
   res.setHeader('Cache-Control', 'no-cache, no-transform');
@@ -4628,6 +5014,7 @@ app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
 
   sendEvent(initialJob);
   if (initialJob.status === 'completed' || initialJob.status === 'failed' || initialJob.status === 'cancelled') {
+    releaseStream();
     return res.end();
   }
 
@@ -4640,12 +5027,14 @@ app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
   const pollTimer = setInterval(async () => {
     if (closed || res.writableEnded) {
       clearInterval(pollTimer);
+      releaseStream();
       return;
     }
     try {
       const current = await database.collection('jobs').findOne(query);
       if (!current) {
         clearInterval(pollTimer);
+        releaseStream();
         if (!res.writableEnded) res.end();
         return;
       }
@@ -4659,17 +5048,20 @@ app.get('/api/jobs/:jobId/stream', requireAuth, async (req: any, res: any) => {
       }
       if (current.status === 'completed' || current.status === 'failed' || current.status === 'cancelled') {
         clearInterval(pollTimer);
+        releaseStream();
         if (!res.writableEnded) res.end();
       }
     } catch {
       clearInterval(pollTimer);
+      releaseStream();
       if (!res.writableEnded) res.end();
     }
-  }, 150);
+  }, 500);
 
   req.on('close', () => {
     closed = true;
     clearInterval(pollTimer);
+    releaseStream();
   });
 });
 

@@ -1,26 +1,34 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { promisify } from 'util';
 import axios from 'axios';
 import * as archiverPkg from 'archiver';
 import type { Archiver } from 'archiver';
 import { ObjectId } from 'mongodb';
 
+const scryptAsync = promisify(crypto.scrypt);
 const ZipArchive = (archiverPkg as any).ZipArchive as new (options?: any) => Archiver;
 
 import {
   PROVIDER_API_TIMEOUT_MS,
   STANDARD_ERROR_CODES,
   TEMP_DROP_DIR,
+  acquireUserDownloadSlot,
   apiError,
   connectToMongo,
+  createSignedScopedToken,
   db,
+  getClientIp,
+  getCookieValue,
   hasTempDiskHeadroom,
   invalidateDriveCache,
   optionalAuth,
   recordAuditEvent,
   requireAuth,
+  setHttpOnlyCookie,
   upload,
+  verifySignedScopedToken,
 } from './core.ts';
 
 import {
@@ -98,18 +106,54 @@ function timingSafeStringEqual(a: string, b: string): boolean {
   return bufA.length === bufB.length && crypto.timingSafeEqual(bufA, bufB);
 }
 
-function hashPasscode(passcode: string): string {
+async function hashPasscode(passcode: string): Promise<string> {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(passcode, salt, 32).toString('hex');
-  return `${salt}:${derived}`;
+  const derived = (await scryptAsync(passcode, salt, 32)) as Buffer;
+  return `${salt}:${derived.toString('hex')}`;
 }
 
-function verifyPasscodeHash(passcode: string, storedHash: string): boolean {
+async function verifyPasscodeHash(passcode: string, storedHash: string): Promise<boolean> {
   const parts = storedHash.split(':');
   if (parts.length !== 2 || !parts[0] || !parts[1]) return false;
   const [salt, expectedHex] = parts;
-  const derivedHex = crypto.scryptSync(passcode, salt, 32).toString('hex');
+  const derivedHex = ((await scryptAsync(passcode, salt, 32)) as Buffer).toString('hex');
   return timingSafeStringEqual(derivedHex, expectedHex);
+}
+
+const TEMP_PASSCODE_MAX_FAILURES = 8;
+const TEMP_PASSCODE_LOCK_MS = 10 * 60 * 1000;
+const tempPasscodeAttempts = new Map<string, { count: number; lockedUntil: number | null; lastAt: number }>();
+
+function checkTempPasscodeThrottle(roomCode: string, ip: string): { allowed: boolean; retryAfterSec: number } {
+  if (process.env.CLOUDYTE_TEST_MODE === '1') return { allowed: true, retryAfterSec: 0 };
+  const key = `${roomCode}:${ip}`;
+  const entry = tempPasscodeAttempts.get(key);
+  if (!entry) return { allowed: true, retryAfterSec: 0 };
+  const now = Date.now();
+  if (entry.lockedUntil && entry.lockedUntil > now) {
+    return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((entry.lockedUntil - now) / 1000)) };
+  }
+  if (now - entry.lastAt > TEMP_PASSCODE_LOCK_MS) {
+    tempPasscodeAttempts.delete(key);
+  }
+  return { allowed: true, retryAfterSec: 0 };
+}
+
+function recordTempPasscodeResult(roomCode: string, ip: string, ok: boolean) {
+  const key = `${roomCode}:${ip}`;
+  if (ok) {
+    tempPasscodeAttempts.delete(key);
+    return;
+  }
+  const now = Date.now();
+  const prev = tempPasscodeAttempts.get(key);
+  const expired = !prev || now - prev.lastAt > TEMP_PASSCODE_LOCK_MS;
+  const count = expired ? 1 : prev.count + 1;
+  tempPasscodeAttempts.set(key, {
+    count,
+    lastAt: now,
+    lockedUntil: count >= TEMP_PASSCODE_MAX_FAILURES ? now + TEMP_PASSCODE_LOCK_MS : null,
+  });
 }
 
 function validateRoomCode(raw: unknown): string | null {
@@ -195,13 +239,20 @@ function isRoomExpired(room: any, nowMs = Date.now()): boolean {
   return Number.isNaN(expMs) || expMs <= nowMs;
 }
 
+function getTempOwnerCookieName(roomCode: string): string {
+  return `cloudyte_td_own_${roomCode}`;
+}
+
+function getTempPasscodeCookieName(roomCode: string): string {
+  return `cloudyte_td_pin_${roomCode}`;
+}
+
 function getCreatorTokenFromRequest(req: any): string {
   const headerToken = typeof req.headers['x-temp-creator-token'] === 'string'
     ? req.headers['x-temp-creator-token'].trim()
     : '';
   if (headerToken) return headerToken;
   if (typeof req.body?.creatorToken === 'string') return req.body.creatorToken.trim();
-  if (typeof req.query?.creatorToken === 'string') return req.query.creatorToken.trim();
   return '';
 }
 
@@ -210,7 +261,6 @@ function getPasscodeFromRequest(req: any): string {
     ? req.headers['x-temp-passcode']
     : '';
   if (headerCode) return headerCode;
-  if (typeof req.query?.passcode === 'string') return req.query.passcode;
   if (typeof req.body?.passcode === 'string') return req.body.passcode;
   return '';
 }
@@ -220,6 +270,13 @@ function isRequestRoomOwner(req: any, room: any): boolean {
   if (req.isAdmin) return true;
   if (req.userId && room.ownerUserId && String(req.userId) === String(room.ownerUserId)) {
     return true;
+  }
+  const roomCode = String(room.roomCode || '');
+  if (roomCode && room.creatorTokenHash) {
+    const ownerCookie = getCookieValue(req, getTempOwnerCookieName(roomCode));
+    if (verifySignedScopedToken(ownerCookie, 'temp_owner', roomCode, String(room.creatorTokenHash))) {
+      return true;
+    }
   }
   const candidateToken = getCreatorTokenFromRequest(req);
   if (candidateToken && room.creatorTokenHash) {
@@ -231,12 +288,26 @@ function isRequestRoomOwner(req: any, room: any): boolean {
   return false;
 }
 
-function hasValidPasscodeAccess(req: any, room: any, isOwner: boolean): boolean {
-  if (!room?.passcodeHash) return true;
-  if (isOwner) return true;
+async function hasValidPasscodeAccess(req: any, room: any, isOwner: boolean): Promise<{ ok: boolean; viaHeader?: boolean; rateLimited?: boolean; retryAfterSec?: number }> {
+  if (!room?.passcodeHash) return { ok: true };
+  if (isOwner) return { ok: true };
+  const roomCode = String(room.roomCode || '');
+  if (roomCode) {
+    const unlockCookie = getCookieValue(req, getTempPasscodeCookieName(roomCode));
+    if (verifySignedScopedToken(unlockCookie, 'temp_passcode', roomCode, String(room.passcodeHash))) {
+      return { ok: true };
+    }
+  }
   const supplied = getPasscodeFromRequest(req);
-  if (!supplied) return false;
-  return verifyPasscodeHash(supplied, String(room.passcodeHash));
+  if (!supplied) return { ok: false };
+  const ip = getClientIp(req);
+  const throttle = checkTempPasscodeThrottle(roomCode, ip);
+  if (!throttle.allowed) {
+    return { ok: false, rateLimited: true, retryAfterSec: throttle.retryAfterSec };
+  }
+  const ok = await verifyPasscodeHash(supplied, String(room.passcodeHash));
+  recordTempPasscodeResult(roomCode, ip, ok);
+  return { ok, viaHeader: ok };
 }
 
 function buildPublicShareOrigin(req: any): string {
@@ -392,7 +463,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         rooms: rooms.map((room: any) => serialiseTempRoom(room, req, true)),
       });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to load temp rooms', req.requestId, true);
+      console.error('[TempDrop] List rooms error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to load temp rooms', req.requestId, true);
     }
   });
 
@@ -422,7 +494,20 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (passcodeRaw.length > 64) {
         return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Passcode cannot exceed 64 characters', req.requestId);
       }
-      const passcodeHash = passcodeRaw ? hashPasscode(passcodeRaw) : null;
+      const passcodeHash = passcodeRaw ? await hashPasscode(passcodeRaw) : null;
+
+      // Limit concurrent active anonymous temp rooms per IP to prevent unauthenticated storage/resource sprawl
+      const creatorIp = getClientIp(req);
+      if (!req.userId && process.env.CLOUDYTE_TEST_MODE !== '1') {
+        const activeAnonRooms = await database.collection('temp_rooms').countDocuments({
+          ownerUserId: null,
+          creatorIp,
+          expiresAt: { $gt: new Date() },
+        });
+        if (activeAnonRooms >= 10) {
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many active anonymous temp rooms from this IP. Wait for existing rooms to expire or sign in.', req.requestId, true);
+        }
+      }
 
       const rawTargetAccountId = typeof body.targetAccountId === 'string' ? body.targetAccountId.trim() : '';
       let driveConfig: {
@@ -491,6 +576,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       const doc = {
         roomCode,
         ownerUserId: req.userId ? String(req.userId) : null,
+        creatorIp,
         creatorTokenHash,
         title,
         note,
@@ -518,6 +604,10 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         hasPasscode: Boolean(passcodeHash),
       });
 
+      const ownerCookieTtlSec = Math.min(7 * 24 * 3600, Math.max(3600, Math.ceil(ttlHours * 3600)));
+      const signedOwnerCookie = createSignedScopedToken('temp_owner', roomCode, creatorTokenHash, ownerCookieTtlSec);
+      setHttpOnlyCookie(req, res, getTempOwnerCookieName(roomCode), signedOwnerCookie, ownerCookieTtlSec, '/');
+
       const serialised = serialiseTempRoom(doc, req, true);
       res.status(201).json({
         success: true,
@@ -527,12 +617,13 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         shareUrl: serialised.shareUrl,
       });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to create temp room', req.requestId, true);
+      console.error('[TempDrop] Create room error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to create temp room', req.requestId, true);
     }
   });
 
   // Get room details & files (no auth required)
-  app.get('/api/temp-rooms/:roomCode', optionalAuth, async (req: any, res: any) => {
+  app.get('/api/temp-rooms/:roomCode', optionalAuth, ...withDownloadLimit, async (req: any, res: any) => {
     try {
       const roomCode = validateRoomCode(req.params.roomCode);
       if (!roomCode) {
@@ -545,7 +636,12 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       }
 
       const isOwner = isRequestRoomOwner(req, room);
-      if (!hasValidPasscodeAccess(req, room, isOwner)) {
+      const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+      if (!passCheck.ok) {
+        if (passCheck.rateLimited) {
+          res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+        }
         return res.status(403).json({
           error: 'Passcode required to open this temp room',
           code: 'TEMP_PASSCODE_REQUIRED',
@@ -559,6 +655,12 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         });
       }
 
+      if (passCheck.viaHeader && room.passcodeHash) {
+        const remainingSec = Math.max(300, Math.min(24 * 3600, Math.floor((new Date(room.expiresAt).getTime() - Date.now()) / 1000)));
+        const signedPassCookie = createSignedScopedToken('temp_passcode', roomCode, String(room.passcodeHash), remainingSec);
+        setHttpOnlyCookie(req, res, getTempPasscodeCookieName(roomCode), signedPassCookie, remainingSec, '/');
+      }
+
       const hideFilesForVisitor = room.accessMode === 'upload_only' && !isOwner;
       const rawFiles = hideFilesForVisitor
         ? []
@@ -570,7 +672,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         files: rawFiles.map((doc: any) => serialiseTempFile(doc, roomCode)),
       });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to load temp room', req.requestId, true);
+      console.error('[TempDrop] Get room error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to load temp room', req.requestId, true);
     }
   });
 
@@ -612,7 +715,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
           return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid passcode format', req.requestId);
         }
         const trimmed = body.passcode.trim();
-        updates.passcodeHash = trimmed ? hashPasscode(trimmed) : null;
+        updates.passcodeHash = trimmed ? await hashPasscode(trimmed) : null;
       }
       if (body.ttlHours !== undefined) {
         const hrs = Number(body.ttlHours);
@@ -633,7 +736,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       const updated = await database.collection('temp_rooms').findOne({ _id: room._id });
       res.json({ success: true, room: serialiseTempRoom(updated, req, true) });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to update temp room', req.requestId, true);
+      console.error('[TempDrop] Update room error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to update temp room', req.requestId, true);
     }
   });
 
@@ -665,13 +769,18 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       recordAuditEvent('temp_room_deleted', { userId: req.userId ? String(req.userId) : null, roomCode });
       res.json({ success: true });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to delete temp room', req.requestId, true);
+      console.error('[TempDrop] Delete room error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to delete temp room', req.requestId, true);
     }
   });
 
   // Upload a file directly to a Temp Room (no auth required)
   app.post('/api/temp-rooms/:roomCode/upload', optionalAuth, ...withUploadLimit, upload.single('file'), async (req: any, res: any) => {
     let movedToRoom = false;
+    let quotaReserved = false;
+    let reservedRoomId: any = null;
+    let reservedBytes = 0;
+    let database: any = null;
     try {
       if (!req.file) {
         return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'No file uploaded', req.requestId);
@@ -680,14 +789,19 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (!roomCode) {
         return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid temp room code', req.requestId);
       }
-      const database = await getDb(req);
+      database = await getDb(req);
       const room = await database.collection('temp_rooms').findOne({ roomCode });
       if (!room || isRoomExpired(room)) {
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
       }
 
       const isOwner = isRequestRoomOwner(req, room);
-      if (!hasValidPasscodeAccess(req, room, isOwner)) {
+      const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+      if (!passCheck.ok) {
+        if (passCheck.rateLimited) {
+          res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+        }
         return apiError(res, 403, 'TEMP_PASSCODE_REQUIRED', 'Valid passcode required to upload to this room', req.requestId);
       }
       if (room.accessMode === 'download_only' && !isOwner) {
@@ -697,21 +811,36 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       const fileSize = Number(req.file.size || 0);
       const maxFileBytes = Number(room.maxFileBytes || DEFAULT_TEMP_FILE_MAX_BYTES);
       const maxRoomBytes = Number(room.maxBytes || DEFAULT_TEMP_ROOM_MAX_BYTES);
-      const currentUsed = Math.max(0, Number(room.usedBytes || 0));
-      const currentCount = Math.max(0, Number(room.fileCount || 0));
 
-      if (currentCount >= MAX_FILES_PER_TEMP_ROOM) {
-        return apiError(res, 413, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, `Temp room reached the ${MAX_FILES_PER_TEMP_ROOM}-file limit`, req.requestId);
-      }
       if (fileSize > maxFileBytes) {
         return apiError(res, 413, STANDARD_ERROR_CODES.BAD_REQUEST, `File exceeds the ${Math.round(maxFileBytes / (1024 * 1024))} MB temp file limit`, req.requestId);
-      }
-      if (currentUsed + fileSize > maxRoomBytes) {
-        return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Temp room storage capacity is full', req.requestId);
       }
       if (!hasTempDiskHeadroom(fileSize)) {
         return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Server temporary storage is full', req.requestId, true);
       }
+
+      // Atomic quota reservation prevents concurrent TOCTOU bypasses of room fileCount / maxBytes
+      const now = new Date();
+      const reserveRes: any = await database.collection('temp_rooms').findOneAndUpdate(
+        {
+          _id: room._id,
+          fileCount: { $lt: MAX_FILES_PER_TEMP_ROOM },
+          usedBytes: { $lte: Math.max(0, maxRoomBytes - fileSize) },
+        },
+        { $inc: { usedBytes: fileSize, fileCount: 1 }, $set: { updatedAt: now } },
+        { returnDocument: 'after' }
+      );
+      const reservedRoom = reserveRes?.value ?? reserveRes;
+      if (!reservedRoom) {
+        const latest = await database.collection('temp_rooms').findOne({ _id: room._id });
+        if (latest && Number(latest.fileCount || 0) >= MAX_FILES_PER_TEMP_ROOM) {
+          return apiError(res, 413, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, `Temp room reached the ${MAX_FILES_PER_TEMP_ROOM}-file limit`, req.requestId);
+        }
+        return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Temp room storage capacity is full', req.requestId);
+      }
+      quotaReserved = true;
+      reservedRoomId = room._id;
+      reservedBytes = fileSize;
 
       const safeName = normalizeSafeFilename(req.file.originalname, 'file.bin');
       const mimeType = typeof req.file.mimetype === 'string' && req.file.mimetype ? req.file.mimetype.slice(0, 160) : 'application/octet-stream';
@@ -719,7 +848,6 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       const uploadedByLabel = rawLabel
         ? rawLabel.replace(/[\x00-\x1f\x7f]/g, '').slice(0, 40)
         : (isOwner ? 'Owner' : 'Guest');
-      const now = new Date();
       let doc: any;
 
       if (room.storageMode === 'drive' && room.targetAccountId) {
@@ -777,9 +905,6 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
           createdAt: now,
         };
       } else {
-        if (!hasTempDiskHeadroom(fileSize)) {
-          return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Server temporary storage is full', req.requestId, true);
-        }
         const ext = path.extname(safeName).replace(/[^a-zA-Z0-9.]/g, '').slice(0, 16);
         const storageName = `${Date.now()}_${crypto.randomBytes(8).toString('hex')}${ext}`;
         const destPath = resolveTempDropFilePath(roomCode, storageName);
@@ -805,11 +930,7 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
 
       const ins = await database.collection('temp_files').insertOne(doc);
       doc._id = doc._id ?? ins?.insertedId;
-
-      await database.collection('temp_rooms').updateOne(
-        { _id: room._id },
-        { $inc: { usedBytes: fileSize, fileCount: 1 }, $set: { updatedAt: now } }
-      );
+      quotaReserved = false; // Committed
 
       recordAuditEvent('temp_file_uploaded', {
         userId: req.userId ? String(req.userId) : null,
@@ -824,8 +945,14 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         file: serialiseTempFile(doc, roomCode),
       });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Temp upload failed', req.requestId, true);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Temp upload failed', req.requestId, true);
     } finally {
+      if (quotaReserved && database && reservedRoomId) {
+        database.collection('temp_rooms').updateOne(
+          { _id: reservedRoomId },
+          { $inc: { usedBytes: -reservedBytes, fileCount: -1 } }
+        ).catch(() => {});
+      }
       if (!movedToRoom && req.file?.path) {
         safeUnlink(req.file.path);
       }
@@ -848,7 +975,12 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       }
 
       const isOwner = isRequestRoomOwner(req, room);
-      if (!hasValidPasscodeAccess(req, room, isOwner)) {
+      const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+      if (!passCheck.ok) {
+        if (passCheck.rateLimited) {
+          res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+        }
         return apiError(res, 403, 'TEMP_PASSCODE_REQUIRED', 'Passcode required to access files in this temp room', req.requestId);
       }
       if (room.accessMode === 'upload_only' && !isOwner) {
@@ -1039,8 +1171,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       });
       readStream.pipe(res);
     } catch (err: any) {
+      console.error('[TempDrop] Download error:', err);
       if (!res.headersSent) {
-        apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Temp download failed', req.requestId, true);
+        apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Temp download failed', req.requestId, true);
       }
     }
   };
@@ -1061,7 +1194,12 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
       }
       const isOwner = isRequestRoomOwner(req, room);
-      if (!hasValidPasscodeAccess(req, room, isOwner)) {
+      const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+      if (!passCheck.ok) {
+        if (passCheck.rateLimited) {
+          res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+        }
         return apiError(res, 403, 'TEMP_PASSCODE_REQUIRED', 'Passcode required to download this temp room', req.requestId);
       }
       if (room.accessMode === 'upload_only' && !isOwner) {
@@ -1072,6 +1210,13 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       if (fileDocs.length === 0) {
         return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'No files in this temp room yet', req.requestId);
       }
+
+      const downloadSlot = acquireUserDownloadSlot(req.userId ? String(req.userId) : `ip:${getClientIp(req)}`);
+      if (!downloadSlot.ok) {
+        return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many concurrent downloads', req.requestId, true);
+      }
+      res.once('close', downloadSlot.release);
+      res.once('finish', downloadSlot.release);
 
       const safeArchiveName = `${normalizeSafeFilename(room.title || `temp_${roomCode}`, `temp_${roomCode}`).replace(/\.zip$/i, '')}.zip`;
       res.setHeader('Content-Type', 'application/zip');
@@ -1129,8 +1274,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       database.collection('temp_rooms').updateOne({ _id: room._id }, { $inc: { downloadCount: 1 } }).catch(() => {});
       await archive.finalize();
     } catch (err: any) {
+      console.error('[TempDrop] Archive download error:', err);
       if (!res.headersSent) {
-        apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to build temp room archive', req.requestId, true);
+        apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to build temp room archive', req.requestId, true);
       }
     }
   });
@@ -1177,7 +1323,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
 
       res.json({ success: true, usedBytes: nextUsed, fileCount: nextCount });
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to delete temp file', req.requestId, true);
+      console.error('[TempDrop] Delete temp file error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to delete temp file', req.requestId, true);
     }
   });
 
@@ -1204,7 +1351,12 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Temp room not found or expired', req.requestId);
       }
       const isOwner = isRequestRoomOwner(req, room);
-      if (!hasValidPasscodeAccess(req, room, isOwner)) {
+      const passCheck = await hasValidPasscodeAccess(req, room, isOwner);
+      if (!passCheck.ok) {
+        if (passCheck.rateLimited) {
+          res.setHeader('Retry-After', String(passCheck.retryAfterSec || 60));
+          return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many failed passcode attempts. Try again later.', req.requestId, true);
+        }
         return apiError(res, 403, 'TEMP_PASSCODE_REQUIRED', 'Passcode required to access this temp room', req.requestId);
       }
       if (room.accessMode === 'upload_only' && !isOwner) {
@@ -1225,6 +1377,9 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
       let stagedTempPath: string | null = null;
       try {
         if (fileDoc.storageMode === 'drive' && fileDoc.accountId && fileDoc.providerFileId) {
+          if (!hasTempDiskHeadroom(Number(fileDoc.size || 0))) {
+            return apiError(res, 507, STANDARD_ERROR_CODES.INSUFFICIENT_STORAGE, 'Server temporary storage is full', req.requestId, true);
+          }
           if (!ObjectId.isValid(String(fileDoc.accountId))) {
             return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Source drive account missing', req.requestId);
           }
@@ -1296,7 +1451,8 @@ export function registerTempDropRoutes(app: any, rateLimiters?: { uploadLimiter?
         if (stagedTempPath) safeUnlink(stagedTempPath);
       }
     } catch (err: any) {
-      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, err?.message || 'Failed to save temp file to drive', req.requestId, true);
+      console.error('[TempDrop] Save to drive error:', err);
+      apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to save temp file to drive', req.requestId, true);
     }
   });
 }

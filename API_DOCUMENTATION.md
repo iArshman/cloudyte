@@ -17,26 +17,29 @@ All API routes are served under the root URL of your deployed Cloudyte server.
 
 ## 2. Authentication & Access Tokens
 
-Most endpoints require user authentication. Cloudyte supports two bearer credential types in the standard HTTP `Authorization` header:
+Most endpoints require user authentication. Cloudyte supports two credential types:
 
-1. **Session Token** (returned by `POST /api/login`):
+1. **Interactive Session** (returned by `POST /api/login` both in the JSON response body and as an `HttpOnly` `cloudyte_session` cookie):
    ```http
    Authorization: Bearer <session_token>
    ```
-2. **Personal Access Token (PAT)** (created via `POST /api/tokens` with fine-grained scopes and optional account/folder confinement):
+   *(Browser clients automatically send the `HttpOnly` `cloudyte_session` cookie on same-origin requests such as `<img>`, `<video>`, and downloads without exposing tokens in URLs.)*
+2. **Personal Access Token (PAT)** (created via `POST /api/tokens` with fine-grained scopes and optional account/folder confinement — **must** be passed via `Authorization` header):
    ```http
    Authorization: Bearer pat_<token>
    ```
+   *(For privilege isolation, PATs are blocked with `403 FORBIDDEN` from managing sessions `/api/sessions*`, tokens `/api/tokens*`, user settings `/api/user/settings`, or `/api/admin/*` routes, even if created by an admin user.)*
 
-*Alternative Query Parameter & One-Time Download Tickets:*
-- For native media players or WebViews that cannot set custom headers, prefer issuing a short-lived or single-use **Download Ticket** (`POST /api/download-tickets` -> `GET /api/download/ticket/:ticket`) so bearer tokens never appear in URLs or logs.
-- Legacy query-parameter tokens (`GET /api/download/:accountId/:fileId?token=<session_token>`) and signed media URLs (`GET /api/media-link/:accountId/:fileId`) also remain supported.
+*Media Playback & Download Tickets (No Query-String Tokens):*
+- Query-string authentication (`?token=...`) is **rejected (`401 UNAUTHORIZED`)** across all endpoints to prevent credential leakage in URLs, logs, and referrers.
+- For native media players, download managers, or external tools that cannot set `Authorization` headers or cookies, issue a short-lived or single-use **Download Ticket** (`POST /api/download-tickets` -> `GET /api/download/ticket/:ticket`) or an HMAC-signed media URL (`GET /api/media-link/:accountId/:fileId`).
 
-*Origin Protection:*
-- When `ALLOWED_ORIGINS` (comma-separated origin list) is configured, state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying an `Origin` header are validated against the allowlist (`403 FORBIDDEN` on mismatch).
+*Origin / CSRF Protection:*
+- When `ALLOWED_ORIGINS` (comma-separated origin list) is configured, state-changing requests (`POST`, `PUT`, `PATCH`, `DELETE`) carrying an `Origin` header are validated strictly against the allowlist (`403 FORBIDDEN` on mismatch).
+- Even when `ALLOWED_ORIGINS` is unset, cookie-authenticated state-changing requests require a matching same-origin `Origin` header.
 
 *Admin Basic Auth:*
-Admin endpoints also accept HTTP Basic Auth using the root credentials:
+When `ADMIN_USERNAME` and `ADMIN_PASSWORD` are explicitly configured in the server environment, admin endpoints also accept HTTP Basic Auth (default credentials are disabled outside automated tests):
 ```http
 Authorization: Basic <base64(admin_username:admin_password)>
 ```
@@ -123,13 +126,14 @@ Register a new user account if public registration is enabled. Subject to rate l
 - **Errors:** `400 Bad Request` (missing fields, username taken, registration disabled), `429 Too Many Requests`.
 
 ### 3.4 User Login (with Progressive Throttling & Lockout)
-Authenticate with username and password to receive a persistent session token.
+Authenticate with username and password to receive a persistent session token and an `HttpOnly` `cloudyte_session` cookie (`SameSite=None; Secure; Partitioned` over HTTPS, `SameSite=Lax` on local HTTP).
 - **Method & Route:** `POST /api/login`
 - **Auth Required:** No
-- **Brute-Force Protection:**
-  - Tracked independently per username and per client IP (`LOGIN_WINDOW_MS`, default 15 minutes).
+- **Brute-Force & Enumeration Protection:**
+  - Tracked per `(username, client IP)` pair and per client IP (`LOGIN_WINDOW_MS`, default 15 minutes) using the socket IP (or proxy IP only when `TRUST_PROXY` is configured), preventing spoofed `X-Forwarded-For` bypasses or remote lockout DoS.
   - Applies a progressive delay (`250ms`, `500ms`, `1000ms`, up to `2000ms`) starting after the 2nd failed attempt.
-  - Locks out the username/IP for `LOGIN_LOCKOUT_MS` (default 15 minutes) after `LOGIN_MAX_ATTEMPTS` (default 5) failed attempts, returning `429 RATE_LIMITED` with a `Retry-After` header.
+  - Locks out after `LOGIN_MAX_ATTEMPTS` (default 5) failed attempts for `LOGIN_LOCKOUT_MS` (default 15 minutes), returning `429 RATE_LIMITED` with a `Retry-After` header.
+  - Returns a uniform `401 Unauthorized` (`"Invalid credentials"`) with constant-time dummy bcrypt verification for nonexistent or deactivated users to prevent username enumeration.
 - **Request Body (JSON):**
   ```json
   {
@@ -146,10 +150,10 @@ Authenticate with username and password to receive a persistent session token.
     "isAdmin": false
   }
   ```
-- **Errors:** `401 Unauthorized` (invalid credentials or deactivated account), `429 Too Many Requests` (rate limit or login lockout active).
+- **Errors:** `401 Unauthorized` (`"Invalid credentials"`), `429 Too Many Requests` (rate limit or login lockout active).
 
 ### 3.5 Logout
-Revokes the current session (`revokedAt`) in MongoDB and evicts it from the in-memory auth cache.
+Revokes the current session (`revokedAt`) in MongoDB, evicts it from the in-memory auth cache, and clears the `cloudyte_session` cookie.
 - **Method & Route:** `POST /api/logout`
 - **Auth Required:** Yes
 - **Response (200 OK):**
@@ -160,7 +164,7 @@ Revokes the current session (`revokedAt`) in MongoDB and evicts it from the in-m
   ```
 
 ### 3.6 Active Device Sessions, IP History & Sliding Expiry
-List or revoke active login sessions for the authenticated user (raw tokens are never returned).
+List or revoke active login sessions for the authenticated user (raw tokens are never returned). Requires an **interactive session** (PATs return `403 FORBIDDEN`).
 - **Sliding Session Expiry & Device Tracking:** Sessions default to a 30-day TTL (`expiresAt`), slide forward automatically on activity, and track `deviceName`, `userAgent`, current `ip`, and recent `ipHistory` (up to 10 distinct IPs).
 - **List Sessions:** `GET /api/sessions`
   - **Response (200 OK):** Array of `{ sessionId, deviceName, userAgent, ip, ipHistory, createdAt, lastActiveAt, lastUsedAt, expiresAt, isCurrent }`.
@@ -168,18 +172,18 @@ List or revoke active login sessions for the authenticated user (raw tokens are 
   - Marks the session as revoked (`revokedAt`) and immediately invalidates it (`200 OK`: `{ "success": true }`).
 
 ### 3.7 Personal Access Tokens (PATs) with Scopes & Confinement
-Issue scoped, revocable API tokens for CLI tools, automation scripts, or third-party integrations without exposing a full user session.
+Issue scoped, revocable API tokens for CLI tools, AI assistants (MCP/OpenAPI), automation scripts, or third-party integrations without exposing a full user session. Managing tokens (`/api/tokens*`) requires an **interactive session** (PATs return `403 FORBIDDEN`).
 - **Supported Scopes:**
-  - `read`: Read-only access (`GET` / `HEAD` endpoints such as file listings, downloads, thumbnails, storage summary).
+  - `read`: Read-only access (`GET` / `HEAD` endpoints such as file listings, downloads, thumbnails, storage summary, manifests).
   - `write`: Upload files, create folders, rename, copy, move, and manage upload sessions.
   - `delete`: Soft-delete files, permanently delete files, and empty trash.
   - `share`: Create or revoke public share links (`/api/share*`).
-  - `admin`: Access admin endpoints (only effective if the owning user is an admin).
+- **Privilege Isolation:** PATs never inherit admin privileges and are always blocked from `/api/admin/*`, `/api/tokens*`, `/api/sessions*`, and `/api/user/settings`.
 - **Account & Folder Confinement:**
-  - If `accountId` is set on the token, requests targeting any other `accountId` are rejected with `403 FORBIDDEN`.
-  - If `rootFolderId` is set on the token, requests targeting folders outside that root folder path are rejected with `403 FORBIDDEN`.
+  - If `accountId` is set on the token, `GET /api/accounts` and `GET /api/shares` are filtered to that account, and requests targeting any other `accountId` are rejected with `403 FORBIDDEN`.
+  - If `rootFolderId` is set on the token, requests targeting folders, files, downloads, shares, or manifests outside that root folder path are rejected with `403 FORBIDDEN`.
 - **List Active Tokens:** `GET /api/tokens`
-  - **Response (200 OK):** Array of `{ tokenId, name, tokenPreview, scopes, accountId, rootFolderId, createdAt, lastUsedAt, expiresAt }`.
+  - **Response (200 OK):** Array of `{ id, tokenId, name, tokenPreview, scopes, accountId, rootFolderId, createdAt, lastUsedAt, expiresAt }`. The full secret `token` is **only returned once** at creation time and is masked (`pat_xxxxxx…yyyy`) in subsequent listings.
 - **Create Token:** `POST /api/tokens`
   - **Request Body (JSON):**
     ```json
@@ -205,7 +209,7 @@ Issue scoped, revocable API tokens for CLI tools, automation scripts, or third-p
     }
     ```
 - **Revoke Token:** `DELETE /api/tokens/:tokenId`
-  - Immediately revokes the token (`200 OK`: `{ "success": true }`).
+  - Immediately revokes the token (`200 OK`: `{ "success": true, "revokedTokenId": "..." }`).
 
 ---
 
@@ -233,7 +237,7 @@ Retrieves the logged-in user's profile and preferences.
 ### 4.2 Update User Settings
 Configures default storage drive and automated backup drive preferences.
 - **Method & Route:** `POST /api/user/settings`
-- **Auth Required:** Yes
+- **Auth Required:** Yes (interactive session only; PATs return `403 FORBIDDEN`)
 - **Request Body (JSON):**
   ```json
   {
@@ -494,7 +498,7 @@ Downloads all non-trashed files, text notes, and Forum Topic folders of a Telegr
 Telegram channels natively store media as flat message streams without directories or folder structures, while Forum Groups organize messages into Topics (`message_thread_id`). Cloudyte combines both with a **hybrid storage engine**:
 1. **Raw File Binaries:** Stored directly in the linked Telegram channel or group as message attachments (providing virtually unlimited, free cloud storage).
 2. **Virtual Filesystem in MongoDB:** All directories, Forum Topic mappings, custom file names, MIME types, and share IDs are indexed and managed in MongoDB collections:
-   - **`tg_files` collection:** Stores each file's metadata (`messageId`, `threadId`, `accountId`, `name`, `size`, `mimeType`, `folder`, `shareId`, `date`).
+   - **`tg_files` collection:** Stores each file's metadata (`messageId`, `threadId`, `accountId`, `name`, `size`, `mimeType`, `folder`, optional `shareId` created only when explicitly shared, `date`).
    - **`tg_folders` collection:** Stores virtual directory paths and optional Telegram Forum Topic links (`accountId`, `name`, `path`, `threadId`, `createdAt`).
 
 #### Telegram Drive Database Schema:
@@ -506,7 +510,7 @@ interface TgFileDoc {
   accountId: ObjectId;    // Linked tgdrive account _id
   messageId: number;      // Telegram message ID in the channel/group
   threadId?: number;      // Optional Telegram Forum Topic ID (message_thread_id)
-  shareId: string;        // Public share code (for /s/:shareId)
+  shareId?: string;       // Optional 128-bit share code (assigned only when explicitly shared via POST /api/share)
   name: string;           // File display name (e.g. "presentation.pdf")
   size: number;           // File size in bytes
   mimeType: string;       // Detected MIME type
@@ -583,7 +587,6 @@ Fetches files and subfolders within a specific account and directory.
       "createdAt": "10/27/2026",
       "mimeType": "video/mp4",
       "folder": "",
-      "shareId": "a1b2c3",
       "isTgDrive": true,
       "updatedAt": 1729980000000,
       "thumbUrl": "/api/thumb/65d8a1f2e4b0111111111111/65d8a2b5e4b0222222222222?s=256"
@@ -594,7 +597,7 @@ Fetches files and subfolders within a specific account and directory.
 ### 6.2 Get File Thumbnail
 Generates or serves an optimized cover thumbnail for images and videos across Telegram Drive, Google Drive, and OneDrive.
 - **Method & Route:** `GET /api/thumb/:accountId/:fileId`
-- **Auth Required:** Yes (`Authorization: Bearer <session_token>` or `?token=<session_token>`)
+- **Auth Required:** Yes (`Authorization: Bearer <token>` or `cloudyte_session` cookie)
 - **Query Parameters:**
   - `s` *(Optional)*: Thumbnail dimension in pixels, clamped between 64 and 512 (default: `256`).
 - **Caching & Performance:**
@@ -671,15 +674,15 @@ Recommended for large files and interrupted networks:
 ### 6.5 Download or Stream File (`GET` & `HEAD`)
 Streams or downloads a file from any linked drive (Telegram, Google Drive, OneDrive).
 - **Method & Route:** `GET /api/download/:accountId/:fileId` and `HEAD /api/download/:accountId/:fileId`
-- **Auth Required:** Yes (`Authorization` header, `?token=<session_token>`, or signed media URL)
+- **Auth Required:** Yes (`Authorization: Bearer <token>`, `cloudyte_session` cookie, or signed media URL — `?token=` query strings are rejected with `401`)
 - **Query Parameters:**
-  - `preview=1` *(Optional)*: Sets `Content-Disposition: inline` instead of `attachment`, enabling in-app preview for images, PDFs, and video playback.
+  - `preview=1` *(Optional)*: Sets `Content-Disposition: inline` **only** for a strict allowlist of safe non-executable media/document MIME types (`image/png|jpeg|gif|webp|avif|bmp`, `video/mp4|webm|ogg`, `audio/mpeg|ogg|wav|mp4|webm|flac`, `application/pdf`, `text/plain`). Active or non-allowlisted web formats (such as `text/html`, `image/svg+xml`, `application/xml`, `text/javascript`) are always forced to `Content-Disposition: attachment`, `Content-Type: application/octet-stream`, and `Content-Security-Policy: sandbox; default-src 'none'`.
 - **Headers, Byte-Range & Resume Streaming:**
   - Always bypasses HTTP gzip/deflate compression on download streams (`Accept-Encoding: identity` upstream) so exact `Content-Length` (total file size) is always preserved for browsers and download managers.
-  - Sends `Accept-Ranges: bytes`, `X-Accel-Buffering: no`, `Cache-Control: private, no-cache, no-transform` (or `max-age=86400, no-transform` for unencrypted `?preview=1`), `Content-Type`, `Content-Length`, `ETag`, and RFC 6266 / 5987 safe `Content-Disposition` (`buildSafeContentDisposition`).
+  - Sends `Accept-Ranges: bytes`, `X-Accel-Buffering: no`, `Content-Security-Policy` (sandboxed on downloads, PDF-only scriptless CSP on inline PDFs), `Cache-Control: private, no-cache, no-transform` (or `max-age=86400, no-transform` for unencrypted `?preview=1`), `Content-Type`, `Content-Length`, `ETag`, and RFC 6266 / 5987 safe `Content-Disposition` (`buildSafeContentDisposition`).
   - Supports full RFC 9110 single byte-range requests (`Range: bytes=start-end`, `bytes=start-`, and suffix `bytes=-N`) returning `206 Partial Content` + `Content-Range`, `If-Range` ETag validation (automatically falling back to `200 OK` full file on ETag mismatch), and `416 Range Not Satisfiable` (`Content-Range: bytes */<total>`) on malformed or out-of-bounds ranges.
   - Supports `HEAD` requests (with optional `Range`) to inspect exact file size, `Accept-Ranges`, MIME type, and ETag before downloading bytes.
-  - Enforces per-user concurrent download limits (`MAX_CONCURRENT_DOWNLOADS_PER_USER`) and idle-stream timeouts (`DOWNLOAD_IDLE_TIMEOUT_MS`), destroying upstream provider streams immediately on client disconnect.
+  - Enforces PAT `rootFolderId` confinement, per-user concurrent download limits (`MAX_CONCURRENT_DOWNLOADS_PER_USER`), and idle-stream timeouts (`DOWNLOAD_IDLE_TIMEOUT_MS`), destroying upstream provider streams immediately on client disconnect.
 
 #### 6.5.1 One-Time & Resumable Download Tickets (`/api/download-tickets`)
 Issue a short-lived resumable or single-use download ticket so native media players, external download managers (IDM/ADM), or browser downloads never expose bearer tokens in query strings.
@@ -709,7 +712,7 @@ Issue a short-lived resumable or single-use download ticket so native media play
   - **Auth Required:** No (the ticket itself is the file-scoped capability)
   - **Behavior:**
     - `HEAD` validates the ticket and returns `Content-Length`, `Accept-Ranges: bytes`, `ETag`, and `Content-Disposition` **without** incrementing `usedCount` (so metadata probes never burn `singleUse: true` tickets).
-    - `GET` streams the file uncompressed with full HTTP `Range` (`206` / `If-Range` / `416`) support. For `singleUse: true` tickets, the first `GET` consumes the ticket and subsequent `GET` calls return `410 Gone`; for `singleUse: false` tickets, pause/resume and multi-part range requests work until `expiresAt` or manual revocation (`404`/`410`).
+    - `GET` streams the file uncompressed with full HTTP `Range` (`206` / `If-Range` / `416`) support. For `singleUse: true` tickets, the first `GET` atomically claims the ticket via `findOneAndUpdate` (`usedCount < 1`) so concurrent requests cannot race; subsequent `GET` calls return `410 Gone`. For `singleUse: false` tickets, pause/resume and multi-part range requests work until `expiresAt` or manual revocation (`404`/`410`).
 - **Revoke Ticket:** `DELETE /api/download-tickets/:ticket`
   - **Auth Required:** Yes
   - **Response (200 OK):** `{ "success": true, "revokedTicket": "dlt_..." }`
@@ -867,9 +870,10 @@ Duplicates a file in the destination directory or clones it across different sto
     }
     ```
 - **Queue Health & Worker Heartbeat Endpoint:** `GET /api/jobs/health`
-  - **Response (200 OK):** Returns `{ ok: true, workerHealthy: true, lastWorkerHeartbeatAt, activeJobs, maxConcurrentJobs, activeTransfers, queues: { cross_account_transfer: { queued, running, retrying, deadLetter, completed, failed, cancelled }, ... } }`.
+  - **Auth Required:** Admin interactive session or configured Admin Basic Auth (`403 FORBIDDEN` for non-admin users and PATs).
+  - **Response (200 OK):** Returns `{ ok: true, workerId, activeWorkers, maxConcurrentWorkers, maxQueueDepth, lastWorkerHeartbeatAt, workerHeartbeats, totals: { queued, running, failed, deadLettered }, queues: { cross_account_transfer: { queued, running }, ... } }`.
 - **Real-Time Job Progress Stream (SSE):** `GET /api/jobs/:jobId/stream`
-  - Streams Server-Sent Events (`text/event-stream`) as job `stage` and `progressPct` advance until completion, failure, or cancellation.
+  - Streams Server-Sent Events (`text/event-stream`) as job `stage` and `progressPct` advance until completion, failure, or cancellation. Capped at **5 concurrent SSE streams per user** (`429 RATE_LIMITED` when exceeded).
 - **Cancel Job:** `POST /api/jobs/:jobId/cancel`
   - Cooperatively cancels a `queued` or `running` job, aborts in-flight transfers via an atomic cancellation fence, and guarantees the source file is never deleted on a cancelled move.
 - **Retry Failed / Cancelled Job:** `POST /api/jobs/:jobId/retry`
@@ -897,19 +901,19 @@ Duplicates a file in the destination directory or clones it across different sto
 
 ## 8. Public Share Links (7-Point Validated)
 
-Every public share request (`/s/:shareId` and `/api/public/download/:shareId`) enforces a **7-point live validation check**:
-1. Share record exists
-2. Share is active (`revokedAt == null`)
+Files are private by default — uploading or copying a file never creates a public `shareId`. Every public share request (`/s/:shareId` and `/api/public/download/:shareId`) requires an explicit record in `shares` and enforces a **7-point live validation check**:
+1. Active share record exists in `shares`
+2. Share is active (`active !== false` and `revoked !== true`)
 3. Share has not expired (`expiresAt`)
-4. Share download count is within `maxDownloads` and `allowDownload !== false`
-5. Optional share PIN matches (`?pin=<pin>` or `X-Share-Pin: <pin>`)
+4. Share download count is within `maxDownloads` (enforced atomically) and `allowDownload !== false`
+5. Optional share PIN matches via constant-time comparison (`X-Share-Pin: <pin>` header or signed `HttpOnly` unlock cookie set by `POST /s/:shareId/unlock`; query-string `?pin=` is rejected)
 6. Linked storage account exists and is active
 7. Underlying file still exists on the provider and is **neither trashed nor permanently deleted**
 
 ### 8.1 Create Public Share Link
-Generates a shareable URL for any non-encrypted file with optional expiration, download cap, and PIN protection.
+Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file with optional expiration, download cap, and PIN protection.
 - **Method & Route:** `POST /api/share`
-- **Auth Required:** Yes (`share` scope)
+- **Auth Required:** Yes (`share` scope; enforces PAT `accountId` and `rootFolderId` confinement)
 - **Request Body (JSON):**
   ```json
   {
@@ -925,38 +929,36 @@ Generates a shareable URL for any non-encrypted file with optional expiration, d
   ```json
   {
     "success": true,
-    "shareId": "a1b2c3",
-    "shareUrl": "https://your-domain.com/s/a1b2c3",
+    "shareId": "1Dr6wDP0dUX4WIIya26gFQ",
+    "shareUrl": "https://your-domain.com/s/1Dr6wDP0dUX4WIIya26gFQ",
     "expiresAt": "2026-11-20T09:00:00.000Z",
-    "maxDownloads": 10,
-    "hasPin": true,
-    "allowDownload": true
+    "maxDownloads": 10
   }
   ```
 
 ### 8.2 List & Revoke Public Shares
 - **List Active Shares:** `GET /api/shares`
-  - Returns the authenticated user's active shares (`shareId`, `accountId`, `fileId`, `fileName`, `createdAt`, `expiresAt`, `maxDownloads`, `downloadCount`, `hasPin`, `allowDownload`).
+  - Returns the authenticated user's active shares (filtered to confined `accountId` when called with an account-confined PAT): `{ shareId, accountId, fileId, active, allowDownload, expiresAt, maxDownloads, downloadCount, hasPin, createdAt }`.
 - **Revoke Share:** `DELETE /api/share/:shareId`
-  - Marks the share as revoked (`revokedAt`) so `/s/:shareId` and `/api/public/download/:shareId` immediately stop serving the file (`200 OK`: `{ "success": true }`).
+  - Verifies share ownership (or admin) and marks the share as revoked (`revoked: true`, `revokedAt`) so `/s/:shareId` and `/api/public/download/:shareId` immediately return `410 Gone` (`200 OK`: `{ "success": true, "revokedShareId": "..." }`).
 
 ### 8.3 Public Direct Download (`GET` & `HEAD`)
-Direct binary file stream for shared files (no auth required; pass `?pin=<pin>` or `X-Share-Pin` if PIN-protected).
+Direct binary file stream for shared files (no auth required; pass `X-Share-Pin: <pin>` header or unlock via `POST /s/:shareId/unlock` cookie if PIN-protected).
 - **Method & Route:** `GET /api/public/download/:shareId` and `HEAD /api/public/download/:shareId`
 - **Auth Required:** No
-- **Response:** Uncompressed binary file stream with exact `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, no-cache, no-transform`, and safe RFC 6266 `Content-Disposition: attachment`. Supports `HEAD` metadata probes, full HTTP `Range` (`206` / `If-Range` / `416`) pause/resume, and only increments `downloadCount` on full downloads or byte-range requests starting at offset `0` (not on `HEAD` probes or mid-file resume chunks).
+- **Response:** Uncompressed binary file stream with exact `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, no-cache, no-transform`, `Content-Security-Policy: sandbox; default-src 'none'`, and safe RFC 6266 `Content-Disposition: attachment`. Supports `HEAD` metadata probes (non-counting) and HTTP `Range` (`206` / `If-Range` / `416`) pause/resume. `maxDownloads` is incremented atomically per download; legitimate mid-file resume chunks from a client that already started at offset `0` within the active resume window do not double-count, while cold `Range: bytes=1-` requests are counted against `maxDownloads`.
 
-### 8.4 Public Share Landing Page
-HTML preview and download web page for end users (pass `?pin=<pin>` if PIN-protected).
-- **Method & Route:** `GET /s/:shareId`
+### 8.4 Public Share Landing Page & PIN Unlock
+HTML preview and download web page for end users.
+- **Method & Route:** `GET /s/:shareId` and `POST /s/:shareId/unlock`
 - **Auth Required:** No
-- **Response:** Styled HTML landing page with file metadata, thumbnail preview, and direct download button.
+- **Response:** Self-contained HTML landing page styled with inline CSS (no external CDN scripts, strict `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`), escaped file metadata, and a direct download button without exposing internal account or file IDs. For PIN-protected shares, browser visits render an inline PIN entry form that posts to `POST /s/:shareId/unlock` (rate-limited after 10 failed attempts per share/IP) and sets a short-lived HMAC-signed `HttpOnly` unlock cookie; API clients can pass `X-Share-Pin: <pin>` directly or `POST /s/:shareId/unlock` with `{ "pin": "..." }`.
 
 ---
 
 ## 9. Admin Endpoints
 
-All admin endpoints require an authenticated session where `isAdmin: true` or HTTP Basic Auth.
+All `/api/admin/*` endpoints (and `GET /api/jobs/health`) require an **interactive authenticated session** where `isAdmin: true`, or configured HTTP Basic Auth (`ADMIN_USERNAME`/`ADMIN_PASSWORD`). Personal Access Tokens are always rejected with `403 FORBIDDEN`.
 
 ### 9.1 Get Platform Stats
 - **Route:** `GET /api/admin/stats`
@@ -975,7 +977,7 @@ All admin endpoints require an authenticated session where `isAdmin: true` or HT
 - **Response:** `{ "success": true, "isActive": false }`
 
 ### 9.5 Delete User Account
-Permanently deletes the user and all their linked accounts and file references.
+Permanently deletes the user and cascade-deletes all linked accounts, file metadata, sessions, API tokens, shares, download tickets, jobs, and owned Temp Drop rooms/files.
 - **Route:** `DELETE /api/admin/users/:id`
 - **Response:** `{ "success": true }`
 
@@ -1055,35 +1057,39 @@ Queries structured security and operational audit records persisted in `audit_lo
 | :--- | :--- | :--- | :--- | :--- |
 | **Health Check** | `/healthz` | GET | None | Liveness check returns `{ "ok": true, "uptimeSec": ... }` |
 | **Readiness Check** | `/readyz` | GET | None | Checks MongoDB connectivity and temp disk headroom |
-| **Login** | `/api/login` | POST | None | Progressive throttling & lockout; returns Bearer `token` |
+| **Login** | `/api/login` | POST | None | Progressive throttling & lockout; returns Bearer `token` + `HttpOnly` cookie |
 | **Register** | `/api/register` | POST | None | Rate limited (10/min) |
-| **Active Sessions** | `/api/sessions` | GET / DELETE | Bearer | List or revoke active device sessions (with IP history) |
-| **Personal Access Tokens**| `/api/tokens` | GET / POST / DELETE | Bearer | Scoped PATs (`read`, `write`, `delete`, `share`) + account/folder confinement |
-| **List Drives** | `/api/accounts` | GET | Bearer | Returns all linked drives |
-| **Storage Summary** | `/api/storage/summary` | GET | Bearer | Pass `?accountId=<id>` or `all`; returns `usedBytes`, `totalBytes`, `fileCount`, `categories` |
-| **Google OAuth** | `/api/auth/drive-link` | GET | Bearer | Open returned `url` in Chrome Custom Tabs |
-| **OneDrive OAuth** | `/api/auth/onedrive-link` | GET | Bearer | Open returned `url` in Chrome Custom Tabs |
-| **Add TG Drive** | `/api/tgdrive/register` | POST | Bearer | Pass `channelId` and `driveName` |
-| **List Files** | `/api/files` | GET | Bearer | Supports `cursor`, `limit`, weak ETag 304, returns `sizeBytes`, `updatedAt` & `thumbUrl` |
-| **Thumbnail** | `/api/thumb/:accId/:fileId` | GET | Bearer or `?token=` | Optimized image/video thumbnail with negative retry cache, `?s=256` |
-| **Create Folder** | `/api/folders` | POST | Bearer | Pass `name` & `parentId` |
-| **Upload File** | `/api/upload/:accountId` | POST | Bearer | Multipart Form: `file` & `folderId` + `Idempotency-Key` |
-| **Upload Sessions** | `/api/upload-sessions/:accId` | POST / PUT / GET / DELETE | Bearer | Resumable chunked uploads (`X-Chunk-Sha256`, deduplication, quota & archive-bomb checks) |
-| **Download/Stream** | `/api/download/:accId/:fileId`| GET / HEAD | Bearer or `?token=` | Uncompressed `Content-Length`, `Range`/`If-Range`/`416`, `HEAD`, RFC 6266/5987, ETag 304, `?preview=1` |
-| **Download Tickets** | `/api/download-tickets` | POST / DELETE | Bearer | Issue or revoke resumable (`singleUse: false`) or one-time download tickets (`dlt_...`) |
+| **Active Sessions** | `/api/sessions` | GET / DELETE | Session | Interactive session only (no PATs); list or revoke active device sessions |
+| **Personal Access Tokens**| `/api/tokens` | GET / POST / DELETE | Session | Interactive session only; creates scoped PATs (`read`, `write`, `delete`, `share`); lists masked previews |
+| **List Drives** | `/api/accounts` | GET | Bearer / Cookie | Returns linked drives (filtered by PAT `accountId` confinement) |
+| **Storage Summary** | `/api/storage/summary` | GET | Bearer / Cookie | Pass `?accountId=<id>` or `all`; returns `usedBytes`, `totalBytes`, `fileCount`, `categories` |
+| **Google OAuth** | `/api/auth/drive-link` | GET | Bearer / Cookie | Open returned `url` in Chrome Custom Tabs |
+| **OneDrive OAuth** | `/api/auth/onedrive-link` | GET | Bearer / Cookie | Open returned `url` in Chrome Custom Tabs |
+| **Add TG Drive** | `/api/tgdrive/register` | POST | Bearer / Cookie | Pass `channelId` and `driveName` (verifies Telegram channel admin ownership) |
+| **List Files** | `/api/files` | GET | Bearer / Cookie | Supports `cursor`, `limit`, weak ETag 304, returns `sizeBytes`, `updatedAt` & `thumbUrl` |
+| **Thumbnail** | `/api/thumb/:accId/:fileId` | GET | Bearer / Cookie | Optimized image/video thumbnail with negative retry cache, `?s=256` |
+| **Create Folder** | `/api/folders` | POST | Bearer / Cookie | Pass `name` & `parentId` |
+| **Upload File** | `/api/upload/:accountId` | POST | Bearer / Cookie | Multipart Form: `file` & `folderId` + `Idempotency-Key` |
+| **Upload Sessions** | `/api/upload-sessions/:accId` | POST / PUT / GET / DELETE | Bearer / Cookie | Resumable chunked uploads (`X-Chunk-Sha256`, deduplication, quota & archive-bomb checks) |
+| **Download/Stream** | `/api/download/:accId/:fileId`| GET / HEAD | Bearer / Cookie / Signed | Uncompressed `Content-Length`, `Range`/`If-Range`/`416`, `HEAD`, safe-MIME `?preview=1`, sandbox CSP |
+| **Download Tickets** | `/api/download-tickets` | POST / DELETE | Bearer / Cookie | Issue or revoke resumable (`singleUse: false`) or atomic one-time download tickets (`dlt_...`) |
 | **Redeem Ticket** | `/api/download/ticket/:ticket`| GET / HEAD | None | Probe size (`HEAD`, non-consuming) or stream/resume file (`Range` 206) via ticket |
-| **Trash Management** | `/api/trash` | GET / POST / DELETE | Bearer | List trashed files, `/api/trash/restore`, or permanent delete |
-| **Move File** | `/api/files/move` | POST | Bearer | Supports same-drive & cross-drive transfers (`?async=true` for job queue) |
-| **Copy File** | `/api/files/copy` | POST | Bearer | Supports same-drive & cross-drive cloning (`?async=true` for job queue) |
-| **Jobs Queue** | `/api/jobs` | GET / POST | Bearer | Unified Operation model, `/api/jobs/health`, SSE `/stream`, `/cancel`, `/retry` |
-| **Batch Backups** | `/api/backups/batch` | POST | Bearer | Background batch backup, `/:jobId/verify`, and conflict-safe `/:jobId/restore` |
-| **Share Links** | `/api/share` & `/api/shares` | POST / GET / DELETE | Bearer | 7-point validated shares with `expiresInHours`, `maxDownloads`, `pin`, and revocation |
-| **Public Download**| `/api/public/download/:shareId`| GET / HEAD | None | 7-point validated direct download with `HEAD`, `Content-Length`, & `Range` resume (`?pin=` if PIN-protected) |
-| **Put Key Backup** | `/api/accounts/:id/encryption/key-backup` | PUT | Bearer | Store opaque PBKDF2-wrapped encryption key backup |
-| **Get Key Backup** | `/api/accounts/:id/encryption/key-backup` | GET | Bearer | Retrieve opaque wrapped encryption key backup |
-| **Delete Key Backup**| `/api/accounts/:id/encryption/key-backup` | DELETE | Bearer | Delete stored key backup (`204 No Content`) |
-| **Admin Metrics** | `/api/admin/metrics` | GET | Admin | Full process, disk, provider, queue, cache, and alert telemetry |
-| **Admin Audit Logs** | `/api/admin/audit-logs` | GET | Admin | Query structured security and operational audit records |
+| **Trash Management** | `/api/trash` | GET / POST / DELETE | Bearer / Cookie | List trashed files, `/api/trash/restore`, or permanent delete |
+| **Move File** | `/api/files/move` | POST | Bearer / Cookie | Supports same-drive & cross-drive transfers (`?async=true` for job queue) |
+| **Copy File** | `/api/files/copy` | POST | Bearer / Cookie | Supports same-drive & cross-drive cloning (`?async=true` for job queue) |
+| **Jobs Queue** | `/api/jobs` | GET / POST | Bearer / Cookie | Unified Operation model, SSE `/stream` (max 5/user), `/cancel`, `/retry` |
+| **Queue Health** | `/api/jobs/health` | GET | Admin | Multi-queue worker heartbeat and queue depth status (admin-only) |
+| **Batch Backups** | `/api/backups/batch` | POST | Bearer / Cookie | Background batch backup, `/:jobId/verify`, and conflict-safe `/:jobId/restore` |
+| **Share Links** | `/api/share` & `/api/shares` | POST / GET / DELETE | Bearer / Cookie | 128-bit 7-point validated shares with `expiresInHours`, `maxDownloads`, `pin`, and revocation |
+| **Public Download**| `/api/public/download/:shareId`| GET / HEAD | None | 7-point validated direct download with atomic `maxDownloads`, `HEAD`, `Content-Length`, & `Range` resume |
+| **Temp Drop Rooms** | `/api/temp-rooms` | POST / GET / PATCH / DELETE | Optional | No-auth temporary drop rooms (temp disk or owner-bound Drive) with optional passcode & ZIP download |
+| **AI Bridge / MCP** | `/mcp` & `/api/openapi.json` | POST / GET | Bearer (PAT) | Streamable HTTP MCP server (max 20-item JSON-RPC batch) & OpenAPI 3.1 spec |
+| **CLI Download** | `/api/cli/download` | GET | None | Downloads zero-dependency `cloudyte.mjs` terminal CLI (HTTPS enforced on remote hosts) |
+| **Put Key Backup** | `/api/accounts/:id/encryption/key-backup` | PUT | Bearer / Cookie | Store opaque PBKDF2-wrapped encryption key backup |
+| **Get Key Backup** | `/api/accounts/:id/encryption/key-backup` | GET | Bearer / Cookie | Retrieve opaque wrapped encryption key backup |
+| **Delete Key Backup**| `/api/accounts/:id/encryption/key-backup` | DELETE | Bearer / Cookie | Delete stored key backup (`204 No Content`) |
+| **Admin Metrics** | `/api/admin/metrics` | GET | Admin | Full process, disk, provider, queue, cache, and alert telemetry (interactive admin only) |
+| **Admin Audit Logs** | `/api/admin/audit-logs` | GET | Admin | Query structured security and operational audit records (interactive admin only) |
 
 ---
 
@@ -1191,7 +1197,7 @@ Clients may store an opaque PBKDF2-wrapped key backup per account. The server ne
 Enumerates all non-trashed folders and files across an account (or a specific subfolder) with sanitized relative paths and byte sizes so native clients (such as the Cloudyte Android app) can queue whole-drive resumable downloads via HTTP `Range` requests.
 
 - **Method & Route:** `GET /api/accounts/:accountId/manifest`
-- **Auth Required:** Yes (account owner or admin)
+- **Auth Required:** Yes (account owner or admin; enforces PAT `rootFolderId` confinement)
 - **Query Parameters:**
   - `folderId` *(optional)*: Scope manifest to a specific subfolder (relative paths are returned relative to this folder).
   - `maxFiles` *(optional, default `25000`, max `25000`)*: Maximum number of file entries returned.
@@ -1261,3 +1267,32 @@ Configure `TELEGRAM_WORKER_BOT_TOKENS` (comma-, semicolon-, or newline-separated
 - **`FLOOD_WAIT` Circuit Breaker:** Automatically puts any rate-limited bot on cooldown for its exact Telegram `FLOOD_WAIT` duration and immediately fails over to the next healthy bot.
 - **Per-Channel Auto-Routing:** If a worker bot is not an admin in a specific channel/group, the pool marks that worker ineligible for that channel and routes seamlessly to eligible bots or the main bot.
 - **Observability:** Safe, token-free pool metrics are exposed in `GET /api/admin/metrics` under `telegramBotPool`.
+
+---
+
+## 13. Temp Drop Area, AI Bridge (MCP / OpenAPI) & Terminal CLI
+
+### 13.1 Temp Drop Rooms (`/api/temp-rooms/*`)
+No-auth temporary file drop rooms supporting either server temp-disk storage or owner-authenticated bound Drive storage (`storageMode: "temp_disk" | "drive"`).
+- **Create Room:** `POST /api/temp-rooms` (anonymous creation capped at **10 active rooms per IP**; binding a Drive requires user auth).
+- **Inspect / Manage Room:** `GET /api/temp-rooms/:roomCode`, `PATCH /api/temp-rooms/:roomCode`, `DELETE /api/temp-rooms/:roomCode` (pass `X-Temp-Creator-Token` header, signed `HttpOnly` room-owner cookie issued on creation, or owner session; query-string secrets are rejected).
+- **Passcode Protection:** Pass `X-Temp-Passcode: <passcode>` header on protected rooms (query-string `?passcode=` is rejected). Successful unlock sets an HMAC-signed `HttpOnly` cookie for subsequent downloads. Passcodes are hashed with async `scrypt` and enforce a **10-minute lockout after 8 failed attempts** per room/IP (`429 RATE_LIMITED`).
+- **Upload / Download / ZIP / Save-to-Drive:**
+  - `POST /api/temp-rooms/:roomCode/upload` — Atomically enforces per-room file count and byte quotas (`findOneAndUpdate` with rollback on provider failure).
+  - `GET /api/temp-rooms/:roomCode/files/:fileId/download` — Supports HTTP `Range` and forces `attachment` + sandbox CSP.
+  - `GET /api/temp-rooms/:roomCode/zip` — Streams a ZIP archive bounded by per-user/IP download concurrency slots.
+  - `POST /api/temp-rooms/:roomCode/files/:fileId/save-to-drive` — Authenticated users can copy any temp-disk file into their own linked drive (checks `MIN_TEMP_FREE_BYTES` headroom).
+
+### 13.2 AI Bridge & MCP Server (`/mcp`, `/api/openapi.json`, `/api/ai/*`)
+- **OpenAPI Spec:** `GET /api/openapi.json` (unauthenticated schema describing Bearer-authenticated AI endpoints).
+- **MCP Endpoint:** `POST /mcp` (Streamable HTTP JSON-RPC 2.0, authenticated via `Authorization: Bearer <PAT>`). Batch requests are capped at **20 JSON-RPC items** (`400 BAD_REQUEST` if exceeded) and executed sequentially.
+- **URL Upload SSRF Protection (`POST /api/ai/upload-from-url/:accountId`):** Resolves DNS before connecting and blocks private, loopback, link-local, multicast, IPv4-mapped IPv6, NAT64, Teredo, 6to4, and non-global IPv6 addresses across redirects.
+
+### 13.3 Terminal CLI (`GET /api/cli/download`)
+- Downloads the zero-dependency Node.js 18+ CLI (`cli/cloudyte.mjs`).
+- Refuses to send credentials over cleartext `http://` to non-localhost hosts unless `--insecure` is explicitly passed.
+
+### 13.4 Production Security Environment Requirements
+- **`MEDIA_SIGNING_SECRET`**: **Required when `NODE_ENV=production`** (server refuses to start if unset; ephemeral CSPRNG secret used in development).
+- **`ADMIN_USERNAME` / `ADMIN_PASSWORD`**: Must be explicitly configured to enable Admin Basic Auth (default `admin:password` is disabled outside test mode).
+- **`ALLOW_IFRAME_EMBED`**: Set to `"true"` only if embedding Cloudyte inside a trusted iframe (defaults to strict `X-Frame-Options: DENY` and `frame-ancestors 'none'` in production).

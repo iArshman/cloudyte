@@ -8,6 +8,7 @@ import {
   withSessionLock,
   computeFileSha256,
   escapeDriveQueryValue,
+  isTrustedGraphNextLink,
   type ValidatedUploadSpec,
 } from './protocol.ts';
 
@@ -1034,7 +1035,8 @@ async function collectAccountManifest(
             totalBytes += sizeBytes;
           }
         }
-        nextEndpoint = typeof res?.['@odata.nextLink'] === 'string' ? res['@odata.nextLink'] : null;
+        const candidateNext = typeof res?.['@odata.nextLink'] === 'string' ? res['@odata.nextLink'] : null;
+        nextEndpoint = candidateNext && isTrustedGraphNextLink(candidateNext) ? candidateNext : null;
       }
     }
   }
@@ -1288,7 +1290,7 @@ async function executeDriveTransfer(
             clonedNote.accountId = targetAccount._id;
             clonedNote.folder = destTgFolder;
             clonedNote.name = resolution.resolvedName;
-            clonedNote.shareId = nanoid(6);
+            delete clonedNote.shareId;
             clonedNote.trashed = false;
             delete clonedNote.trashedAt;
             clonedNote.updatedAt = Date.now();
@@ -1336,8 +1338,7 @@ async function executeDriveTransfer(
               clonedDoc.folder = destTgFolder;
               clonedDoc.name = resolution.resolvedName;
               if (clonedDoc.isEncrypted) clonedDoc.opaqueRemoteName = resolution.resolvedName;
-              if (clonedDoc.isEncrypted) delete clonedDoc.shareId;
-              else clonedDoc.shareId = nanoid(6);
+              delete clonedDoc.shareId;
               clonedDoc.trashed = false;
               delete clonedDoc.trashedAt;
               clonedDoc.updatedAt = Date.now();

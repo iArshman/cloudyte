@@ -26,7 +26,6 @@
     "axios": "^1.16.0",
     "bcrypt": "^6.0.0",
     "compression": "^1.8.2",
-    "cookie-session": "^2.1.1",
     "dotenv": "^17.2.3",
     "express": "^4.21.2",
     "express-rate-limit": "^8.7.1",
@@ -59,5 +58,9 @@
     "tsx": "^4.21.0",
     "typescript": "~5.8.2",
     "vite": "^6.2.3"
+  },
+  "overrides": {
+    "glob": ">=14.0.2",
+    "minimatch": ">=10.2.7"
   }
 }

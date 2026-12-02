@@ -60,10 +60,10 @@ Juggling multiple Google accounts, OneDrive storage limits, and scattered Telegr
 
 ### 3. 🔐 Security & Zero-Knowledge E2EE
 - **Client-Side `CYTE1` Encryption (`AES-256-GCM`)**: Encrypt file contents and filenames in the browser or mobile client before a single byte touches the server. The server only sees opaque `cyte_<id>.cyte1` blobs and optionally stores an opaque `PBKDF2-HMAC-SHA256` wrapped key backup.
-- **Personal Access Tokens (PATs)**: Issue revocable tokens (`pat_...`) with granular scopes (`read`, `write`, `delete`, `share`, `admin`) and lock a token down to a **single Cloud Account (`accountId`)** or a **single Subfolder (`rootFolderId`)**.
-- **Brute-Force Lockout & Device Tracking**: Progressive login delays after 2 failed tries, automatic 15-minute lockout after 5 failed attempts, and full session management with **Device Name, User-Agent, and IP History**.
-- **One-Time Download Tickets (`dlt_...`)**: Stream videos or trigger browser downloads without ever exposing your session token in URL query strings.
-- **7-Point Public Share Validation**: Every `/s/:shareId` link verifies live that the share exists, isn't revoked, hasn't expired, is under `maxDownloads`, matches any optional **PIN code**, belongs to an active account, and that the file hasn't been moved to Trash.
+- **Personal Access Tokens (PATs)**: Issue revocable tokens (`pat_...`) with granular scopes (`read`, `write`, `delete`, `share`) and lock a token down to a **single Cloud Account (`accountId`)** or a **single Subfolder (`rootFolderId`)**. PATs are isolated from session/token management and admin routes.
+- **Brute-Force Lockout & Device Tracking**: Progressive login delays after 2 failed tries, automatic 15-minute lockout after 5 failed attempts, `HttpOnly` session cookies, and full session management with **Device Name, User-Agent, and IP History**.
+- **One-Time Download Tickets (`dlt_...`)**: Stream videos or trigger browser downloads without ever exposing your session token in URL query strings (`?token=` is disabled).
+- **7-Point Public Share Validation**: Every 128-bit `/s/:shareId` link requires an explicit active share record and verifies live that it isn't revoked, hasn't expired, is under `maxDownloads`, matches any optional **PIN code**, belongs to an active account, and that the file hasn't been moved to Trash.
 
 ### 4. 🤖 Built-in Telegram Bot + Unlimited "TG Drive"
 - Turn any private Telegram channel into an **unlimited cloud drive** backed by a MongoDB virtual folder hierarchy (`tg_files` + `tg_folders`).
@@ -114,7 +114,7 @@ Juggling multiple Google accounts, OneDrive storage limits, and scattered Telegr
 │   ├── jobs.ts                # Multi-queue worker, cross-account transfers, batch backups & restore
 │   ├── telegram.ts            # Telegraf bot commands & GramJS MTProto channel streaming engine
 │   ├── server.ts              # Express HTTP routes, middleware pipeline & graceful shutdown
-│   └── server.test.ts         # 45-test end-to-end reliability, security & E2EE test suite
+│   └── server.test.ts         # 58-test end-to-end reliability, security & E2EE test suite
 ├── server.ts                  # Root entry point (re-exports backend/server.ts)
 └── API_DOCUMENTATION.md       # Full REST API specification for web & mobile clients
 ```
@@ -218,8 +218,9 @@ You can enable **any combination** of the following storage providers:
 | `TELEGRAM_BOT_TOKEN` | Optional | — | Bot token from `@BotFather` |
 | `TELEGRAM_API_ID` | Optional | — | Telegram MTProto API ID from `my.telegram.org` |
 | `TELEGRAM_API_HASH` | Optional | — | Telegram MTProto API Hash from `my.telegram.org` |
-| `MEDIA_SIGNING_SECRET` | Optional | Auto-derived | HMAC secret for signing `/api/media-link` URLs |
-| `ALLOWED_ORIGINS` | Optional | `*` | Comma-separated allowed Origins for CSRF/CORS protection |
+| `MEDIA_SIGNING_SECRET` | ✅ (Prod) | Random (Dev) | HMAC secret for signing `/api/media-link` URLs (required when `NODE_ENV=production`) |
+| `ALLOWED_ORIGINS` | Optional | Same-Origin | Comma-separated allowed Origins for CSRF/CORS protection |
+| `ALLOW_IFRAME_EMBED` | Optional | `false` | Set to `true` to allow iframe embedding in production (defaults to `X-Frame-Options: DENY`) |
 | `LOGIN_MAX_ATTEMPTS` | Optional | `5` | Failed login attempts before temporary lockout |
 | `LOGIN_WINDOW_MS` | Optional | `900000` (15m) | Window for counting failed login attempts |
 | `LOGIN_LOCKOUT_MS` | Optional | `900000` (15m) | Lockout duration after exceeding `LOGIN_MAX_ATTEMPTS` |
@@ -238,10 +239,10 @@ You can enable **any combination** of the following storage providers:
 
 ## 🧪 Testing & Verification
 
-Cloudyte ships with a comprehensive **45-test integration suite** (`backend/server.test.ts`) that runs against an in-memory mock MongoDB & provider harness (zero external credentials required):
+Cloudyte ships with a comprehensive **58-test integration suite** (`backend/server.test.ts`) that runs against an in-memory mock MongoDB & provider harness (zero external credentials required):
 
 ```bash
-# Run all 45 integration tests (Auth, PATs, Resumable Uploads, E2EE, Transfers, Backups, Trash, Shares)
+# Run all 58 integration tests (Auth, PATs, Security Hardening, Resumable Uploads, E2EE, Transfers, Backups, Trash, Shares, Temp Drop)
 npm test
 
 # Run TypeScript type-checking
@@ -280,7 +281,7 @@ docker run -d \
 ### Health & Observability Endpoints in Production
 - **`GET /healthz`** — Liveness probe (`200 OK` with uptime).
 - **`GET /readyz`** — Readiness probe (`200 OK` when MongoDB is connected & temp disk headroom is healthy).
-- **`GET /api/jobs/health`** — Multi-queue worker heartbeat and queue depth status.
+- **`GET /api/jobs/health`** — Admin-only multi-queue worker heartbeat and queue depth status.
 - **`GET /api/admin/metrics`** — CPU, RAM, event-loop lag, disk usage, cache hit/miss rates, and provider latency/error telemetry.
 - **`GET /api/admin/audit-logs`** — Structured 90-day security & operational audit trail.
 

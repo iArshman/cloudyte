@@ -737,6 +737,11 @@ curl -L -H "Authorization: Bearer <TOKEN>" -O -J "${originUrl}/api/download/<acc
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2 text-sm font-semibold text-[var(--tx)]">
                     <span className="truncate">{t.name}</span>
+                    {t.tokenPreview && (
+                      <code className="text-[11px] font-mono font-normal px-2 py-0.5 rounded-lg bg-[var(--bg)] border border-[var(--bd)] text-[var(--sub)]">
+                        {t.tokenPreview}
+                      </code>
+                    )}
                     <span className="text-xs font-mono font-normal text-[var(--sub)]">· {(t.scopes || []).join(', ')}</span>
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-[var(--sub)] tabular-nums">

@@ -36,7 +36,7 @@ export default function App() {
     ? ((window.history.state as any).path as BreadcrumbItem[])
     : null;
 
-  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(() => !!localStorage.getItem('cloudyte_token'));
+  const [isAuthenticated, setIsAuthenticated] = useState<boolean>(false);
   const [isDarkMode, setIsDarkMode] = useState<boolean>(() => {
     const saved = localStorage.getItem('cloudyte_theme');
     return saved === 'dark' || (!saved && window.matchMedia('(prefers-color-scheme: dark)').matches);
@@ -44,8 +44,8 @@ export default function App() {
   const [colorTheme, setColorTheme] = useState<'default' | 'noir'>(() => {
     return localStorage.getItem('cloudyte_color_theme') === 'noir' ? 'noir' : 'default';
   });
-  const [authToken, setAuthToken]   = useState<string | null>(() => localStorage.getItem('cloudyte_token'));
-  const [tokenType, setTokenType]   = useState<string>(() => localStorage.getItem('cloudyte_token_type') || 'Bearer');
+  const [authToken, setAuthToken]   = useState<string | null>(null);
+  const [tokenType, setTokenType]   = useState<string>('Bearer');
   const [username, setUsername]     = useState<string | null>(() => {
     const saved = localStorage.getItem('cloudyte_username');
     if (saved === 'undefined' || saved === 'null' || !saved) return null;
@@ -371,14 +371,16 @@ export default function App() {
   }, [authToken, tokenType]);
 
   const fetchUserProfile = useCallback(async () => {
-    if (!authToken) {
-      setIsInitializing(false);
-      return;
-    }
+    // Purge any legacy localStorage session tokens from earlier versions
     try {
-      const res = await fetch('/api/me', { headers: getAuthHeaders() });
+      localStorage.removeItem('cloudyte_token');
+      localStorage.removeItem('cloudyte_token_type');
+    } catch { /* ignore */ }
+    try {
+      const res = await fetch('/api/me', { credentials: 'include', headers: getAuthHeaders() });
       if (res.ok) {
         const data = await res.json();
+        setIsAuthenticated(true);
         setUserProfile(data);
         if (data.username) { setUsername(data.username); localStorage.setItem('cloudyte_username', data.username); }
         setIsAdmin(!!data.isAdmin);
@@ -387,14 +389,15 @@ export default function App() {
       } else if (res.status === 401) {
         setIsAuthenticated(false);
         setAuthToken(null);
-        localStorage.removeItem('cloudyte_token');
+        localStorage.removeItem('cloudyte_username');
+        localStorage.removeItem('cloudyte_isAdmin');
       }
     } catch { 
       /* ignore */ 
     } finally {
       setIsInitializing(false);
     }
-  }, [authToken, getAuthHeaders]);
+  }, [getAuthHeaders]);
 
   useEffect(() => { fetchUserProfile(); }, [fetchUserProfile]);
 
@@ -405,9 +408,9 @@ export default function App() {
     try {
       setLoading(true);
       const url = forceRefresh ? '/api/accounts?refresh=1' : '/api/accounts';
-      const res = await fetch(url, { headers: getAuthHeaders(), signal: controller.signal });
+      const res = await fetch(url, { credentials: 'include', headers: getAuthHeaders(), signal: controller.signal });
       clearTimeout(tId);
-      if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); localStorage.removeItem('cloudyte_token'); return; }
+      if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); return; }
       const data = await res.json();
       const list = Array.isArray(data) ? data : [];
       setAccounts(list);
@@ -448,8 +451,8 @@ export default function App() {
     try {
       setLoading(true);
       if (trashMode) {
-        const res = await fetch(`/api/trash?accountId=${encodeURIComponent(accId)}`, { headers: getAuthHeaders() });
-        if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); localStorage.removeItem('cloudyte_token'); return; }
+        const res = await fetch(`/api/trash?accountId=${encodeURIComponent(accId)}`, { credentials: 'include', headers: getAuthHeaders() });
+        if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); return; }
         const data = await res.json();
         if (!res.ok) {
           showToast(data?.error || 'Could not load trash items', 'error');
@@ -465,8 +468,8 @@ export default function App() {
       params.append('accountId', accId);
       if (foldId) params.append('folderId', foldId);
       if (search) params.append('search', search);
-      const res = await fetch(`/api/files?${params.toString()}`, { headers: getAuthHeaders() });
-      if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); localStorage.removeItem('cloudyte_token'); return; }
+      const res = await fetch(`/api/files?${params.toString()}`, { credentials: 'include', headers: getAuthHeaders() });
+      if (res.status === 401) { setIsAuthenticated(false); setAuthToken(null); return; }
       const data = await res.json();
       if (!res.ok) {
         showToast(data?.error || 'Could not load files from this drive', 'error');
@@ -1050,8 +1053,7 @@ export default function App() {
       }
     } catch { /* fallback below */ }
     if (ticketErr) throw ticketErr;
-    const token = localStorage.getItem('cloudyte_token') || '';
-    const suffix = opts.preview ? `?preview=1&token=${encodeURIComponent(token)}` : `?token=${encodeURIComponent(token)}`;
+    const suffix = opts.preview ? '?preview=1' : '';
     return `/api/download/${encodeURIComponent(accId)}/${encodeURIComponent(fileId)}${suffix}`;
   }, [getAuthHeaders]);
 
@@ -1386,6 +1388,7 @@ export default function App() {
                       reject(err);
                     });
                     xhr.open('PUT', `/api/upload-sessions/${session.sessionId}/chunks`);
+                    xhr.withCredentials = true;
                     const h = getAuthHeaders();
                     if (h['Authorization']) xhr.setRequestHeader('Authorization', h['Authorization']);
                     xhr.setRequestHeader('Content-Type', 'application/octet-stream');
@@ -2099,15 +2102,15 @@ export default function App() {
     const abort    = new AbortController();
     const tid      = setTimeout(() => abort.abort(), 10000);
     try {
-      const res = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname, password: pass }), signal: abort.signal });
+      const res = await fetch('/api/login', { method: 'POST', credentials: 'include', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: uname, password: pass }), signal: abort.signal });
       clearTimeout(tid);
       if (!res.ok) { const e = await res.json().catch(() => ({ error: 'Login failed' })); throw new Error(e.error || 'Login failed'); }
       const data = await res.json();
       if (data.success && data.token) {
         const type = 'Bearer';
-        localStorage.setItem('cloudyte_token', data.token);
+        localStorage.removeItem('cloudyte_token');
+        localStorage.removeItem('cloudyte_token_type');
         localStorage.setItem('cloudyte_username', data.username);
-        localStorage.setItem('cloudyte_token_type', type);
         localStorage.setItem('cloudyte_isAdmin', String(!!data.isAdmin));
         setAuthToken(data.token); setTokenType(type); setUsername(data.username); setIsAdmin(!!data.isAdmin); setUserProfile(data); setIsAuthenticated(true);
       } else { throw new Error('Invalid response'); }
@@ -3662,9 +3665,12 @@ export default function App() {
                       type="button"
                       onClick={async () => {
                         setIsProfileMenuOpen(false);
-                        try { await fetch('/api/logout', { method: 'POST', headers: getAuthHeaders() }); } catch { /* ignore */ }
+                        try { await fetch('/api/logout', { method: 'POST', credentials: 'include', headers: getAuthHeaders() }); } catch { /* ignore */ }
                         localStorage.removeItem('cloudyte_token');
                         localStorage.removeItem('cloudyte_username');
+                        localStorage.removeItem('cloudyte_isAdmin');
+                        localStorage.removeItem('cloudyte_token_type');
+                        localStorage.removeItem('cloudyte_temp_creator_tokens');
                         window.history.replaceState(null, '', '/login');
                         window.location.reload();
                       }}
@@ -6853,6 +6859,8 @@ export default function App() {
                     ) : previewFile.type === 'pdf' && (previewFile.url || (previewFile.webViewLink && !previewFile.isTgDrive)) ? (
                       <iframe
                         src={previewFile.url || previewFile.webViewLink}
+                        sandbox="allow-downloads"
+                        referrerPolicy="no-referrer"
                         className="w-[90vw] max-w-5xl h-[82vh] rounded-xl bg-white shadow-2xl border border-white/10"
                         title={previewFile.name}
                       />

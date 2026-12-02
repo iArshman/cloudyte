@@ -697,4 +697,77 @@ export function shouldHonorRangeHeader(headers: Record<string, any> | undefined,
   return true;
 }
 
+/**
+ * Safely sanitizes and encodes a OneDrive / Microsoft Graph search query so
+ * OData / path / query metacharacters cannot break out of search(q='...').
+ */
+export function encodeOneDriveSearchTerm(raw: unknown): string {
+  const cleaned = String(raw || '')
+    .replace(/[\r\n\0/\\?#&()]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 200);
+  const odataEscaped = cleaned.replace(/'/g, "''");
+  return encodeURIComponent(odataEscaped);
+}
 
+/**
+ * Strict allowlist of non-executable MIME types permitted for Content-Disposition: inline.
+ * Active web formats (HTML, XHTML, SVG, XML, JS) are explicitly excluded to prevent same-origin XSS.
+ */
+export const SAFE_INLINE_PREVIEW_MIMES = new Set([
+  'image/png',
+  'image/jpeg',
+  'image/jpg',
+  'image/gif',
+  'image/webp',
+  'image/avif',
+  'image/bmp',
+  'video/mp4',
+  'video/webm',
+  'video/ogg',
+  'audio/mpeg',
+  'audio/ogg',
+  'audio/wav',
+  'audio/mp4',
+  'audio/webm',
+  'audio/flac',
+  'application/pdf',
+  'text/plain',
+]);
+
+export function resolveSafeDownloadHeaders(
+  rawMimeType: unknown,
+  isPreview: boolean,
+  isEncrypted: boolean
+): {
+  dispositionType: 'inline' | 'attachment';
+  contentType: string;
+  cspHeader: string;
+} {
+  if (isEncrypted) {
+    return {
+      dispositionType: 'attachment',
+      contentType: 'application/octet-stream',
+      cspHeader: "sandbox; default-src 'none'",
+    };
+  }
+  const normalized = String(rawMimeType || '')
+    .split(';')[0]
+    .trim()
+    .toLowerCase();
+  const isSafeMime = SAFE_INLINE_PREVIEW_MIMES.has(normalized);
+  const safeInline = Boolean(isPreview && isSafeMime);
+  const contentType = isSafeMime
+    ? (normalized === 'text/plain' ? 'text/plain; charset=utf-8' : normalized)
+    : 'application/octet-stream';
+  const cspHeader =
+    safeInline && normalized === 'application/pdf'
+      ? "default-src 'none'; object-src 'self'; script-src 'none'; base-uri 'none'"
+      : "sandbox; default-src 'none'";
+  return {
+    dispositionType: safeInline ? 'inline' : 'attachment',
+    contentType,
+    cspHeader,
+  };
+}

@@ -15,8 +15,16 @@ import {
   isTgChannelAccessError,
   markTgChannelInaccessible,
 } from './provider.ts';
+import {
+  checkLoginAllowed,
+  recordLoginFailure,
+  recordLoginSuccess,
+  recordAuditEvent,
+} from './core.ts';
+import { encodeOneDriveSearchTerm } from './protocol.ts';
 
 const SALT_ROUNDS = 10;
+const DUMMY_BCRYPT_HASH = '$2b$10$CwTycUXWue0Thq9StjUM0uJ8d2G6u3mP6tN8xH8gH3L5vC6pQ7n2a';
 
 // Shared helpers/state that the bot borrows from the web app (server.ts).
 export interface BotDeps {
@@ -397,12 +405,25 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
     await ctx.deleteMessage().catch(() => {});
     const username = parts[1].trim();
     const password = parts[2];
+    const tgThrottleKey = `tg:${ctx.from.id}`;
+    const loginAllowed = checkLoginAllowed(username, tgThrottleKey);
+    if (!loginAllowed.allowed) {
+      recordAuditEvent('tg_login_locked', { username, tgId: String(ctx.from.id), retryAfterSec: loginAllowed.retryAfterSec });
+      return ctx.reply(`⏳ Too many failed login attempts. Try again in ${loginAllowed.retryAfterSec} seconds.`);
+    }
+
     const user = await database.collection('users').findOne({ username });
-    if (!user || user.isActive === false) return ctx.reply('❌ Invalid credentials or account disabled');
-    
-    const match = await bcrypt.compare(password, user.password);
-    if (!match) return ctx.reply('❌ Invalid credentials');
-    
+    const hashToCompare = user && user.isActive !== false && typeof user.password === 'string'
+      ? user.password
+      : DUMMY_BCRYPT_HASH;
+    const match = await bcrypt.compare(password, hashToCompare);
+    if (!user || user.isActive === false || !match) {
+      await recordLoginFailure(username, tgThrottleKey);
+      recordAuditEvent('tg_login_failed', { username, tgId: String(ctx.from.id) });
+      return ctx.reply('❌ Invalid credentials');
+    }
+
+    recordLoginSuccess(username, tgThrottleKey);
     await database.collection('users').updateOne(
       { _id: user._id },
       { $addToSet: { tgIds: String(ctx.from.id) } }
@@ -487,7 +508,7 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         buttons = files.map((f: any) => [{ text: `📄 ${f.name}`, callback_data: getCb('info', defaultAcc._id.toString(), String(f._id)) }]);
       } else if (defaultAcc.accountType === 'onedrive') {
         const c   = await getOneDriveClient(defaultAcc.tokens, defaultAcc._id.toString());
-        const r   = await c.api(`/me/drive/root/search(q='${queryStr.replace(/[\r\n\0]/g, '').replace(/'/g, "''")}')`).top(8).get();
+        const r   = await c.api(`/me/drive/root/search(q='${encodeOneDriveSearchTerm(queryStr)}')`).top(8).get();
         buttons   = (r.value || []).map((f: any) => [{ text: `📄 ${f.name}`, callback_data: getCb('info', defaultAcc._id.toString(), f.id) }]);
       } else {
         const drive = await getDriveClient(defaultAcc.tokens);
@@ -569,28 +590,46 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
 
     try {
       if (action === 'register_tgdrive_channel') {
-        const channelId = ctx.message.text.trim();
+        const rawChannelId = ctx.message.text.trim();
+        let canonicalChannelId = rawChannelId;
         let isForum = false;
         let chatType = 'channel';
-        // Verify bot is admin first
+        // Verify bot AND requesting Telegram user are both admins of the channel/group
         try {
           const [admins, botInfo, chatInfo] = await Promise.all([
-            bot!.telegram.getChatAdministrators(channelId),
+            bot!.telegram.getChatAdministrators(rawChannelId),
             bot!.telegram.getMe(),
-            bot!.telegram.getChat(channelId).catch(() => null),
+            bot!.telegram.getChat(rawChannelId),
           ]);
-          const isAdmin = admins.some((a: any) => a.user.id === botInfo.id);
-          if (!isAdmin) throw new Error('Bot is not an admin in this channel or group');
-          if (chatInfo) {
-            isForum = Boolean((chatInfo as any).is_forum);
-            chatType = String((chatInfo as any).type || 'channel');
-          }
+          const isBotAdmin = admins.some((a: any) => a.user.id === botInfo.id);
+          if (!isBotAdmin) throw new Error('Bot is not an admin in this channel or group');
+          const isRequesterAdmin = admins.some(
+            (a: any) => String(a.user.id) === String(ctx.from!.id) && (a.status === 'creator' || a.status === 'administrator')
+          );
+          if (!isRequesterAdmin) throw new Error('You must be a creator or administrator of this channel or group');
+          canonicalChannelId = String((chatInfo as any).id);
+          isForum = Boolean((chatInfo as any).is_forum);
+          chatType = String((chatInfo as any).type || 'channel');
         } catch (e: any) {
           delete botState[ctx.from.id];
-          return ctx.reply(`❌ Cannot access channel/group: ${e.message}\n\nMake sure the bot is an admin.`);
+          return ctx.reply(`❌ Cannot register channel/group: ${e.message}\n\nMake sure both you and the bot are admins.`);
+        }
+        const userId = await getUserIdByTg(ctx.from!.id, database);
+        if (!userId) {
+          delete botState[ctx.from.id];
+          return ctx.reply('❌ Session lost. Use /login.');
+        }
+        const claimedByOther = await database.collection('accounts').findOne({
+          accountType: 'tgdrive',
+          userId: { $ne: userId },
+          $or: [{ channelId: canonicalChannelId }, { canonicalChannelId }, { channelId: rawChannelId }],
+        });
+        if (claimedByOther) {
+          delete botState[ctx.from.id];
+          return ctx.reply('❌ This channel or group is already linked to another Cloudyte account.');
         }
         // Channel/Group OK — ask for drive name
-        botState[ctx.from.id] = { action: 'register_tgdrive_name', data: { channelId, isForum, chatType } };
+        botState[ctx.from.id] = { action: 'register_tgdrive_name', data: { channelId: canonicalChannelId, isForum, chatType } };
         const kindLabel = isForum ? 'Forum Group (Topics = Folders)' : (chatType === 'supergroup' || chatType === 'group' ? 'Group' : 'Channel');
         return ctx.reply(`✅ ${kindLabel} verified!\n\nStep 2/2: Send a *name* for this TG Drive\n(e.g. \`My Storage\`, \`Movies Group\`)\n\nThis name will appear in your dashboard.`, { parse_mode: 'Markdown' });
       }
@@ -602,15 +641,24 @@ async function renderAdminPanel(ctx: any, isEdit = false) {
         const userId = await getUserIdByTg(ctx.from!.id, database);
         if (!userId) return ctx.reply('❌ Session lost. Use /login.');
 
+        const claimedByOther = await database.collection('accounts').findOne({
+          accountType: 'tgdrive',
+          userId: { $ne: userId },
+          $or: [{ channelId }, { canonicalChannelId: channelId }],
+        });
+        if (claimedByOther) {
+          return ctx.reply('❌ This channel or group is already linked to another Cloudyte account.');
+        }
+
         await database.collection('accounts').updateOne(
           { userId, channelId, accountType: 'tgdrive' },
-          { $set: { userId, channelId, accountType: 'tgdrive', name: driveName, isForum: Boolean(isForum), chatType, linkedAt: new Date().toISOString() } },
+          { $set: { userId, channelId, canonicalChannelId: channelId, accountType: 'tgdrive', name: driveName, isForum: Boolean(isForum), chatType, linkedAt: new Date().toISOString() } },
           { upsert: true }
         );
         const acc = await database.collection('accounts').findOne({ userId, channelId, accountType: 'tgdrive' });
         const newAccountId = acc!._id;
         // Re-link orphaned files
-        const existingIds = (await database.collection('accounts').find({}, { projection: { _id: 1 } }).toArray()).map((a: any) => a._id);
+        const existingIds = (await database.collection('accounts').find({ userId }, { projection: { _id: 1 } }).toArray()).map((a: any) => a._id);
         const fr = await database.collection('tg_files').updateMany({ accountId: { $nin: existingIds }, userId }, { $set: { accountId: newAccountId } });
         const dr = await database.collection('tg_folders').updateMany({ accountId: { $nin: existingIds }, userId }, { $set: { accountId: newAccountId } });
         clearTgChannelAccessCache(channelId);

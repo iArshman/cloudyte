@@ -17,6 +17,7 @@ import {
   TEMP_DIR,
   JOB_LEASE_MS,
   PROVIDER_API_TIMEOUT_MS,
+  acquireUserDownloadSlot,
   apiError,
   connectToMongo,
   db,
@@ -675,6 +676,7 @@ export async function executeArchiveUnzipJob(
     try {
       const validEntries: ParsedZipEntryMeta[] = [];
       let totalUncompressed = 0;
+      const archiveDiskBytes = fs.statSync(tmpZipPath).size;
 
       await new Promise<void>((resolve, reject) => {
         const cleanup = () => {
@@ -728,6 +730,12 @@ export async function executeArchiveUnzipJob(
           if (totalUncompressed > MAX_UNZIP_TOTAL_BYTES) {
             cleanup();
             reject(new Error('Extracted ZIP size exceeds 4 GiB safety limit'));
+            return;
+          }
+          // Enforce aggregate expansion ratio across all entries (blocks multi-entry sub-50MB zip bombs)
+          if (totalUncompressed > 10 * 1024 * 1024 && archiveDiskBytes > 0 && totalUncompressed / archiveDiskBytes > MAX_ZIP_COMPRESSION_RATIO) {
+            cleanup();
+            reject(Object.assign(new Error('ZIP archive rejected due to abnormal aggregate compression ratio'), { code: 'SUSPICIOUS_ARCHIVE_DETECTED' }));
             return;
           }
 
@@ -1036,6 +1044,13 @@ export function registerArchiveRoutes(
     if (doc.expiresAt && new Date(doc.expiresAt).getTime() <= Date.now()) {
       return apiError(res, 410, STANDARD_ERROR_CODES.NOT_FOUND, 'Archive ticket has expired', req.requestId);
     }
+
+    const downloadSlot = acquireUserDownloadSlot(doc.userId ? String(doc.userId) : `ip:${req.ip || 'anon'}`);
+    if (!downloadSlot.ok) {
+      return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many concurrent downloads', req.requestId, true);
+    }
+    res.once('close', downloadSlot.release);
+    res.once('finish', downloadSlot.release);
 
     const archiveName = normalizeSafeFilename(doc.archiveName || 'archive.zip', 'archive.zip');
     res.setHeader('Content-Type', 'application/zip');

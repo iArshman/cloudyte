@@ -1421,11 +1421,29 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
       createdAt: new Date(),
     });
     assert.ok(xssDoc.insertedId);
+    // Without an explicit `shares` record, tg_files.shareId alone must NOT expose the file publicly
+    const unsharedRes = await fetch(`${baseUrl}/s/${xssShareId}`);
+    assert.equal(unsharedRes.status, 404);
+
+    await mockDb.collection('shares').insertOne({
+      shareId: xssShareId,
+      userId: String(user1Id),
+      accountId: tgAccount1Id,
+      fileId: String(xssDoc.insertedId),
+      active: true,
+      revoked: false,
+      allowDownload: true,
+      downloadCount: 0,
+      createdAt: new Date().toISOString(),
+    });
     const shareRes = await fetch(`${baseUrl}/s/${xssShareId}`);
     assert.equal(shareRes.status, 200);
-    assert.ok(shareRes.headers.get('content-security-policy')?.includes("default-src 'none'"));
+    const csp = shareRes.headers.get('content-security-policy') || '';
+    assert.ok(csp.includes("default-src 'none'"));
+    assert.equal(csp.includes('cdn.tailwindcss.com'), false);
     const html = await shareRes.text();
     assert.equal(html.includes('<script>alert(1)</script>'), false);
+    assert.equal(html.includes('cdn.tailwindcss.com'), false);
     assert.ok(html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'));
   });
 
@@ -2045,18 +2063,47 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     const shareJson: any = await shareCreateRes.json();
     assert.ok(shareJson.shareId);
 
-    // Accessing share page without PIN returns 403
+    // Accessing share page without PIN returns 403 (JSON for API clients, HTML form for browsers)
     const shareNoPin = await fetch(`${baseUrl}/s/${shareJson.shareId}`);
     assert.equal(shareNoPin.status, 403);
+    const shareHtmlPinForm = await fetch(`${baseUrl}/s/${shareJson.shareId}`, {
+      headers: { Accept: 'text/html' },
+    });
+    assert.equal(shareHtmlPinForm.status, 403);
+    const pinFormHtml = await shareHtmlPinForm.text();
+    assert.match(pinFormHtml, /\/unlock/);
 
-    // Accessing share page with valid PIN succeeds
-    const shareWithPin = await fetch(`${baseUrl}/s/${shareJson.shareId}?pin=4321`);
+    // Query-string ?pin= is rejected (secrets never accepted in URLs)
+    const shareQueryPin = await fetch(`${baseUrl}/s/${shareJson.shareId}?pin=4321`);
+    assert.equal(shareQueryPin.status, 403);
+
+    // Accessing share page with X-Share-Pin header succeeds
+    const shareWithPin = await fetch(`${baseUrl}/s/${shareJson.shareId}`, {
+      headers: { 'X-Share-Pin': '4321' },
+    });
     assert.equal(shareWithPin.status, 200);
+
+    // Unlocking via POST /s/:shareId/unlock issues a signed HttpOnly cookie that unlocks GET /s/:shareId
+    const unlockRes = await fetch(`${baseUrl}/s/${shareJson.shareId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pin: '4321' }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const unlockSetCookie = unlockRes.headers.get('set-cookie') || '';
+    assert.match(unlockSetCookie, /HttpOnly/i);
+    const unlockCookiePair = unlockSetCookie.split(';')[0];
+    const shareWithCookie = await fetch(`${baseUrl}/s/${shareJson.shareId}`, {
+      headers: { Cookie: unlockCookiePair },
+    });
+    assert.equal(shareWithCookie.status, 200);
 
     // Revoking share blocks public access with 404/410
     const revokeShareRes = await apiFetch(`/api/share/${shareJson.shareId}`, { method: 'DELETE' });
     assert.equal(revokeShareRes.status, 200);
-    const shareAfterRevoke = await fetch(`${baseUrl}/s/${shareJson.shareId}?pin=4321`);
+    const shareAfterRevoke = await fetch(`${baseUrl}/s/${shareJson.shareId}`, {
+      headers: { 'X-Share-Pin': '4321' },
+    });
     assert.ok(shareAfterRevoke.status === 404 || shareAfterRevoke.status === 410);
 
     // 5. One-Time Download Tickets (using the uploaded raw-stream-test.txt which exists in mock tgMessages)
@@ -2084,14 +2131,19 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     const secondTicketDl = await fetch(`${baseUrl}/api/download/ticket/${ticketJson.ticket}`);
     assert.equal(secondTicketDl.status, 410);
 
-    // 6. Queue Health & Admin Audit Logs
-    const qHealthRes = await apiFetch('/api/jobs/health');
+    // 6. Queue Health (Admin-only) & Admin Audit Logs
+    const nonAdminQHealth = await apiFetch('/api/jobs/health');
+    assert.equal(nonAdminQHealth.status, 403);
+
+    const adminBasicAuth = Buffer.from('admin:password').toString('base64');
+    const qHealthRes = await fetch(`${baseUrl}/api/jobs/health`, {
+      headers: { Authorization: `Basic ${adminBasicAuth}` },
+    });
     assert.equal(qHealthRes.status, 200);
     const qHealth: any = await qHealthRes.json();
     assert.equal(qHealth.ok, true);
     assert.ok(qHealth.queues.cross_account_transfer);
 
-    const adminBasicAuth = Buffer.from('admin:password').toString('base64');
     const auditRes = await fetch(`${baseUrl}/api/admin/audit-logs?limit=20`, {
       headers: { Authorization: `Basic ${adminBasicAuth}` },
     });
@@ -3281,10 +3333,28 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
 
     const lockedRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`);
     assert.equal(lockedRes.status, 403);
+
+    // Query-string ?passcode= and ?creatorToken= are rejected (no secrets in URLs)
+    const queryPassRejected = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}?passcode=drop999`);
+    assert.equal(queryPassRejected.status, 403);
+    const queryOwnerRejected = await fetch(
+      `${baseUrl}/api/temp-rooms/${anonCode}?creatorToken=${encodeURIComponent(createdAnon.creatorToken)}`,
+      { method: 'DELETE' }
+    );
+    assert.equal(queryOwnerRejected.status, 403);
+
     const unlockedRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}`, {
       headers: { 'X-Temp-Passcode': 'drop999' },
     });
     assert.equal(unlockedRes.status, 200);
+    const tempPassCookie = (unlockedRes.headers.get('set-cookie') || '').split(';')[0];
+    assert.ok(tempPassCookie.includes(`cloudyte_td_pin_${anonCode}=`));
+
+    // Signed HttpOnly passcode cookie authorizes file download without passing header or query param
+    const cookieDlRes = await fetch(`${baseUrl}/api/temp-rooms/${anonCode}/files/${upJson.file.id}/download`, {
+      headers: { Cookie: tempPassCookie },
+    });
+    assert.equal(cookieDlRes.status, 200);
 
     // 6. Authenticated owner creates room, visitor uploads, owner saves file directly to TG Drive
     const ownerRoomRes = await apiFetch('/api/temp-rooms', {
@@ -3397,6 +3467,129 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     assert.equal(expiredGet.status, 404);
     const stillInDrive = await mockDb.collection('tg_files').findOne({ _id: tgDoc._id });
     assert.ok(stillInDrive, 'Drive file must remain preserved when deleteOnExpire is false');
+  });
+
+  // ── 69. Security Hardening Regression Suite (F-01 through F-15) ────────────
+  await t.test('69. Security hardening: safe download MIME/CSP, PAT privilege isolation, cookie auth, high-entropy shares, maxDownloads Range guard, MCP batch cap, uniform login errors', async () => {
+    // 1. Safe download headers block inline HTML/SVG XSS on ?preview=1
+    const htmlPayload = Buffer.from('<html><body><script>alert(1)</script></body></html>', 'utf8');
+    const htmlFd = new FormData();
+    htmlFd.append('file', new Blob([htmlPayload], { type: 'text/html' }), 'xss-test.html');
+    const htmlUp = await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: htmlFd });
+    assert.equal(htmlUp.status, 200);
+    const htmlDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, name: 'xss-test.html' });
+    assert.ok(htmlDoc);
+    // Plaintext upload must not auto-generate a shareId
+    assert.equal(Object.prototype.hasOwnProperty.call(htmlDoc, 'shareId'), false);
+
+    const htmlPrev = await apiFetch(`/api/download/${String(tgAccount1Id)}/${String(htmlDoc._id)}?preview=1`);
+    assert.equal(htmlPrev.status, 200);
+    assert.match(String(htmlPrev.headers.get('content-disposition') || ''), /^attachment;/i);
+    assert.equal(htmlPrev.headers.get('content-type'), 'application/octet-stream');
+    assert.ok((htmlPrev.headers.get('content-security-policy') || '').includes('sandbox'));
+    await htmlPrev.arrayBuffer();
+
+    // 2. Query-string ?token= must be rejected; HttpOnly cookie auth must work
+    const queryTokenRes = await fetch(`${baseUrl}/api/accounts?token=${encodeURIComponent(token1)}`);
+    assert.equal(queryTokenRes.status, 401);
+
+    const cookieAuthRes = await fetch(`${baseUrl}/api/accounts`, {
+      headers: { Cookie: `cloudyte_session=${encodeURIComponent(token1)}` },
+    });
+    assert.equal(cookieAuthRes.status, 200);
+
+    // 3. PAT privilege isolation & masked token listing
+    const createPatRes = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Audit Guard PAT', scopes: ['read'], expiresInDays: 7 }),
+    });
+    assert.equal(createPatRes.status, 201);
+    const createdPat: any = await createPatRes.json();
+    assert.ok(String(createdPat.token || '').startsWith('pat_'));
+
+    // Listing PATs with interactive session returns masked tokenPreview and omits full secret token
+    const listPatRes = await apiFetch('/api/tokens');
+    assert.equal(listPatRes.status, 200);
+    const patList: any[] = await listPatRes.json();
+    const listedPat = patList.find((p) => p.tokenId === createdPat.tokenId);
+    assert.ok(listedPat);
+    assert.equal(listedPat.token, undefined);
+    assert.ok(typeof listedPat.tokenPreview === 'string' && listedPat.tokenPreview.includes('…') && listedPat.tokenPreview !== createdPat.token);
+
+    // PAT cannot manage tokens, sessions, or admin endpoints
+    const patOnTokens = await fetch(`${baseUrl}/api/tokens`, {
+      headers: { Authorization: `Bearer ${createdPat.token}` },
+    });
+    assert.equal(patOnTokens.status, 403);
+    const patOnAdmin = await fetch(`${baseUrl}/api/admin/metrics`, {
+      headers: { Authorization: `Bearer ${createdPat.token}` },
+    });
+    assert.equal(patOnAdmin.status, 403);
+
+    // 4. High-entropy shareId + Range: bytes=1- cannot bypass maxDownloads: 1 + orphan share deletion blocked
+    const shareCreateRes = await apiFetch('/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ accountId: String(tgAccount1Id), fileId: String(htmlDoc._id), maxDownloads: 1 }),
+    });
+    assert.equal(shareCreateRes.status, 200);
+    const shareCreated: any = await shareCreateRes.json();
+    assert.ok(String(shareCreated.shareId || '').length >= 20, 'shareId must have >=128 bits entropy');
+
+    const coldRange1 = await fetch(`${baseUrl}/api/public/download/${shareCreated.shareId}`, {
+      headers: { Range: 'bytes=1-10' },
+    });
+    assert.equal(coldRange1.status, 206);
+    await coldRange1.arrayBuffer();
+
+    const coldRange2 = await fetch(`${baseUrl}/api/public/download/${shareCreated.shareId}`, {
+      headers: { Range: 'bytes=1-10' },
+    });
+    assert.equal(coldRange2.status, 410, 'Cold Range: bytes=1- must count toward maxDownloads and be blocked on retry');
+
+    // Non-admin cannot delete an unowned share (missing userId)
+    await mockDb.collection('shares').insertOne({
+      shareId: 'orphan_share_guard_test_12345',
+      userId: null,
+      accountId: tgAccount1Id,
+      fileId: String(htmlDoc._id),
+      active: true,
+      revoked: false,
+      allowDownload: true,
+      downloadCount: 0,
+      createdAt: new Date().toISOString(),
+    });
+    const delOrphanRes = await apiFetch('/api/share/orphan_share_guard_test_12345', { method: 'DELETE' });
+    assert.equal(delOrphanRes.status, 403);
+
+    // 5. MCP JSON-RPC batch capped at 20 items
+    const bigBatch = Array.from({ length: 25 }, (_, idx) => ({ jsonrpc: '2.0', id: idx + 1, method: 'ping' }));
+    const mcpBatchRes = await fetch(`${baseUrl}/mcp`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${createdPat.token}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(bigBatch),
+    });
+    assert.equal(mcpBatchRes.status, 400);
+
+    // 6. Uniform login failure message (prevents username enumeration) & no X-Powered-By header
+    const noUserLogin = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'definitely_nonexistent_user_xyz', password: 'wrongpassword' }),
+    });
+    assert.equal(noUserLogin.status, 401);
+    assert.equal(noUserLogin.headers.get('x-powered-by'), null);
+    const noUserJson: any = await noUserLogin.json();
+
+    const wrongPassLogin = await fetch(`${baseUrl}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ username: 'alice', password: 'wrongpassword' }),
+    });
+    assert.equal(wrongPassLogin.status, 401);
+    const wrongPassJson: any = await wrongPassLogin.json();
+    assert.equal(noUserJson.error, wrongPassJson.error);
   });
 });
 
