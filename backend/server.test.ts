@@ -3591,8 +3591,239 @@ test('Cloudyte E2EE Backend Suite (Tests 1-39)', async (t) => {
     const wrongPassJson: any = await wrongPassLogin.json();
     assert.equal(noUserJson.error, wrongPassJson.error);
   });
+
+  // ── 70. Public Folder Sharing (Gallery, Subfolders, Anti-IDOR, ZIP, PIN) ──
+  await t.test('70. Public folder sharing: PIN cookie unlock, subfolder manifest, encrypted file exclusion, anti-IDOR confinement, ZIP download, and revocation', async () => {
+    // Create folder + nested subfolder in TG Drive
+    const mkRoot = await apiFetch(`/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'PublicAlbum', parentId: 'root' }),
+    });
+    assert.equal(mkRoot.status, 200);
+
+    const mkSub = await apiFetch(`/api/folders?accountId=${String(tgAccount1Id)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: 'Day2', parentId: 'PublicAlbum' }),
+    });
+    assert.equal(mkSub.status, 200);
+
+    // Upload a root file inside PublicAlbum, a nested file inside PublicAlbum/Day2, an encrypted file inside PublicAlbum, and an outside secret file
+    const upRootFd = new FormData();
+    upRootFd.append('folderId', 'PublicAlbum');
+    upRootFd.append('file', new Blob([Buffer.from('Hello from album root', 'utf8')], { type: 'text/plain' }), 'readme.txt');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: upRootFd })).status, 200);
+
+    const upSubFd = new FormData();
+    upSubFd.append('folderId', 'PublicAlbum/Day2');
+    upSubFd.append('file', new Blob([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])], { type: 'image/png' }), 'photo.png');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: upSubFd })).status, 200);
+
+    // Insert an encrypted file inside PublicAlbum (must be excluded from public folder share)
+    await mockDb.collection('tg_files').insertOne({
+      _id: new ObjectId(),
+      accountId: tgAccount1Id,
+      userId: 'user_1',
+      messageId: 99101,
+      name: 'vault-secret.txt.cyte',
+      mimeType: 'application/octet-stream',
+      size: 64,
+      folder: 'PublicAlbum',
+      date: Math.floor(Date.now() / 1000),
+      isEncrypted: true,
+    });
+
+    // Upload a file OUTSIDE PublicAlbum to verify anti-IDOR confinement
+    const upOutsideFd = new FormData();
+    upOutsideFd.append('folderId', 'root');
+    upOutsideFd.append('file', new Blob([Buffer.from('PRIVATE OUTSIDE FILE', 'utf8')], { type: 'text/plain' }), 'outside-private.txt');
+    assert.equal((await apiFetch(`/api/upload/${String(tgAccount1Id)}`, { method: 'POST', body: upOutsideFd })).status, 200);
+
+    const rootFileDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, folder: 'PublicAlbum', name: 'readme.txt' });
+    const subFileDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, folder: 'PublicAlbum/Day2', name: 'photo.png' });
+    const outsideDoc = await mockDb.collection('tg_files').findOne({ accountId: tgAccount1Id, folder: '', name: 'outside-private.txt' });
+    assert.ok(rootFileDoc && subFileDoc && outsideDoc);
+
+    // Create a PIN-protected public folder share
+    const shareRes = await apiFetch('/api/share', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        itemType: 'folder',
+        folderId: 'folder:PublicAlbum',
+        folderName: 'PublicAlbum',
+        pin: '9876',
+        allowDownload: true,
+      }),
+    });
+    assert.equal(shareRes.status, 200);
+    const shareJson: any = await shareRes.json();
+    assert.equal(shareJson.shareType, 'folder');
+    assert.ok(shareJson.shareId && shareJson.shareUrl);
+
+    // 1. Listing items without PIN or with query-string ?pin= is rejected (403)
+    const noPinItems = await fetch(`${baseUrl}/api/public/share/${shareJson.shareId}/items`);
+    assert.equal(noPinItems.status, 403);
+    const queryPinItems = await fetch(`${baseUrl}/api/public/share/${shareJson.shareId}/items?pin=9876`);
+    assert.equal(queryPinItems.status, 403);
+
+    // 2. Unlock via POST /s/:shareId/unlock sets signed HttpOnly cookie
+    const unlockRes = await fetch(`${baseUrl}/s/${shareJson.shareId}/unlock`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ pin: '9876' }),
+    });
+    assert.equal(unlockRes.status, 200);
+    const setCookieHeader = unlockRes.headers.get('set-cookie') || '';
+    const cookiePair = setCookieHeader.split(';')[0];
+    assert.ok(cookiePair.includes('='), 'Unlock must set an HttpOnly cookie');
+
+    // 3. Listing items with valid unlock cookie returns nested unencrypted files, omits encrypted file and internal IDs
+    const itemsRes = await fetch(`${baseUrl}/api/public/share/${shareJson.shareId}/items`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(itemsRes.status, 200);
+    const itemsJson: any = await itemsRes.json();
+    assert.equal(itemsJson.shareType, 'folder');
+    assert.equal(itemsJson.folderName, 'PublicAlbum');
+    assert.equal(itemsJson.totalFiles, 2);
+    assert.ok(itemsJson.files.some((f: any) => f.name === 'readme.txt' && f.folderPath === ''));
+    assert.ok(itemsJson.files.some((f: any) => f.name === 'photo.png' && f.folderPath === 'Day2' && f.isImage === true && Boolean(f.previewUrl)));
+    assert.ok(!itemsJson.files.some((f: any) => f.name === 'vault-secret.txt.cyte'), 'Encrypted files must never appear in public folder share');
+    assert.equal(itemsJson.accountId, undefined);
+    assert.equal(itemsJson.userId, undefined);
+
+    // 4. Downloading a file inside the shared folder succeeds with attachment + sandbox CSP
+    const dlInside = await fetch(`${baseUrl}/api/public/download/${shareJson.shareId}/file/${String(rootFileDoc._id)}`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(dlInside.status, 200);
+    assert.match(String(dlInside.headers.get('content-disposition') || ''), /^attachment;/i);
+    assert.ok((dlInside.headers.get('content-security-policy') || '').includes('sandbox'));
+    assert.equal(await dlInside.text(), 'Hello from album root');
+
+    // 5. Inline image preview (?inline=1) works for safe raster PNG
+    const previewImg = await fetch(`${baseUrl}/api/public/download/${shareJson.shareId}/file/${String(subFileDoc._id)}?inline=1`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(previewImg.status, 200);
+    assert.match(String(previewImg.headers.get('content-disposition') || ''), /^inline;/i);
+    await previewImg.arrayBuffer();
+
+    // 6. Anti-IDOR confinement: requesting a file OUTSIDE PublicAlbum is blocked (404)
+    const dlOutside = await fetch(`${baseUrl}/api/public/download/${shareJson.shareId}/file/${String(outsideDoc._id)}`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(dlOutside.status, 404);
+
+    // 7. Download All as ZIP streams a valid PK archive
+    const zipRes = await fetch(`${baseUrl}/api/public/download/${shareJson.shareId}/zip`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(zipRes.status, 200);
+    assert.equal(zipRes.headers.get('content-type'), 'application/zip');
+    const zipBuf = Buffer.from(await zipRes.arrayBuffer());
+    assert.equal(zipBuf.subarray(0, 2).toString('utf8'), 'PK');
+
+    // 8. Public share landing page renders 200 HTML
+    const pageRes = await fetch(`${baseUrl}/s/${shareJson.shareId}`, {
+      headers: { Cookie: cookiePair },
+    });
+    assert.equal(pageRes.status, 200);
+    const pageHtml = await pageRes.text();
+    assert.ok(pageHtml.includes('PublicAlbum'));
+
+    // 9. GET /api/shares includes shareType: 'folder' and itemName
+    const listSharesRes = await apiFetch('/api/shares');
+    assert.equal(listSharesRes.status, 200);
+    const listShares: any[] = await listSharesRes.json();
+    const matchShare = listShares.find((s) => s.shareId === shareJson.shareId);
+    assert.ok(matchShare);
+    assert.equal(matchShare.shareType, 'folder');
+    assert.equal(matchShare.itemName, 'PublicAlbum');
+
+    // 10. Revoking the folder share immediately blocks items, single-file, and ZIP endpoints with 410
+    const revRes = await apiFetch(`/api/share/${shareJson.shareId}`, { method: 'DELETE' });
+    assert.equal(revRes.status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/public/share/${shareJson.shareId}/items`, { headers: { Cookie: cookiePair } })).status, 410);
+    assert.equal((await fetch(`${baseUrl}/api/public/download/${shareJson.shareId}/zip`, { headers: { Cookie: cookiePair } })).status, 410);
+  });
+
+  // ── 71. Remote URL Upload (POST /api/upload-from-url) SSRF & Auth Guards ──
+  await t.test('71. Upload from URL: blocks SSRF private/loopback/metadata/credentialed URLs, invalid filenames, and enforces PAT write & folder confinement', async () => {
+    const ssrfUrls = [
+      'http://127.0.0.1:3000/healthz',
+      'http://localhost/admin',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://10.0.0.1/internal.bin',
+      'http://192.168.1.1/router.cfg',
+      'file:///etc/passwd',
+      'https://user:secret@example.com/file.txt',
+      'not-a-valid-url',
+    ];
+
+    for (const badUrl of ssrfUrls) {
+      const res = await apiFetch('/api/upload-from-url', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          accountId: String(tgAccount1Id),
+          url: badUrl,
+        }),
+      });
+      assert.equal(res.status, 400, `SSRF/invalid URL should be rejected with 400: ${badUrl}`);
+    }
+
+    // Invalid filename with path traversal / control characters is rejected
+    const badNameRes = await apiFetch('/api/upload-from-url', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        url: 'https://93.184.216.34/sample.txt',
+        fileName: '../escape.txt',
+      }),
+    });
+    assert.equal(badNameRes.status, 400);
+
+    // PAT without write scope is rejected with 403
+    const patRes = await apiFetch('/api/tokens', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        name: 'Read-Only URL Upload Test PAT',
+        scopes: ['read'],
+        accountId: String(tgAccount1Id),
+        expiresInDays: 1,
+      }),
+    });
+    assert.equal(patRes.status, 201);
+    const roPat: any = await patRes.json();
+
+    const patDenied = await fetch(`${baseUrl}/api/upload-from-url`, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${roPat.token}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        url: 'https://93.184.216.34/sample.txt',
+      }),
+    });
+    assert.equal(patDenied.status, 403);
+
+    // Unauthenticated request is rejected with 401
+    const unauth = await fetch(`${baseUrl}/api/upload-from-url`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        accountId: String(tgAccount1Id),
+        url: 'https://93.184.216.34/sample.txt',
+      }),
+    });
+    assert.equal(unauth.status, 401);
+  });
 });
-
-
-
-

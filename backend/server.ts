@@ -13,7 +13,11 @@ import { ObjectId } from 'mongodb';
 import { google } from 'googleapis';
 import { Client } from '@microsoft/microsoft-graph-client';
 import { Api } from 'telegram/tl/index.js';
+import * as archiverPkg from 'archiver';
+import type { Archiver } from 'archiver';
 import { createServer as createViteServer } from 'vite';
+
+const ZipArchive = (archiverPkg as any).ZipArchive as new (options?: any) => Archiver;
 
 import { initBot } from './telegram.ts';
 import { registerAiBridgeRoutes } from './ai-bridge.ts';
@@ -187,7 +191,15 @@ import {
   activeJobWorkers,
   runJobWorker,
 } from './jobs.ts';
-import { registerArchiveRoutes } from './archive.ts';
+import {
+  registerArchiveRoutes,
+  openProviderFileReadStream,
+  waitForEntryStreamAppended,
+} from './archive.ts';
+import {
+  resolveAndValidateExternalUrl,
+  inferFileNameFromUrlAndHeaders,
+} from './remote-fetch.ts';
 
 // ─── Express app setup ────────────────────────────────────────────────────────
 export const app = express();
@@ -372,8 +384,10 @@ app.use('/api/login', authLimiter);
 app.use('/api/register', authLimiter);
 app.use('/api/upload', uploadLimiter);
 app.use('/api/upload-sessions', uploadLimiter);
+app.use('/api/upload-from-url', uploadLimiter);
 app.use('/api/download', downloadLimiter);
 app.use('/api/public/download', downloadLimiter);
+app.use('/api/public/share', downloadLimiter);
 app.use('/s', downloadLimiter);
 app.use('/mcp', heavyApiLimiter);
 app.use('/api/mcp', heavyApiLimiter);
@@ -3531,18 +3545,105 @@ app.get('/api/download/ticket/:ticket', (req: any, res: any) => handleTicketDown
 app.head('/api/download/:accountId/:fileId', requireAuthOrSignedMedia, (req: any, res: any) => handleDownloadRequest(req, res, true));
 app.get('/api/download/:accountId/:fileId', requireAuthOrSignedMedia, (req: any, res: any) => handleDownloadRequest(req, res, false));
 
+// ─── Remote URL Upload (Background Job, SSRF-Protected) ──────────────────────
+app.post('/api/upload-from-url', requireAuth, async (req: any, res: any) => {
+  const { accountId, url, fileName, folderId } = req.body || {};
+  const database = req.db;
+  const userId = req.userId;
 
-// ─── Share (with Expiry, MaxDownloads, PIN, Revocation & 7-Point Validation) ─
+  if (typeof accountId !== 'string' || !accountId.trim()) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'accountId is required', req.requestId);
+  }
+  if (typeof url !== 'string' || !url.trim()) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'url is required', req.requestId);
+  }
+
+  const rawFolder = typeof folderId === 'string' && folderId.startsWith('folder:')
+    ? folderId.slice('folder:'.length)
+    : folderId;
+  const folderCheck = validateSafeFolderId(rawFolder);
+  if (!folderCheck.ok) {
+    return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
+  }
+  if (!isFolderWithinConfinement(req, folderCheck.folderId)) {
+    return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+  }
+
+  const cleanFileName = typeof fileName === 'string' && fileName.trim() ? fileName.trim() : undefined;
+  if (cleanFileName) {
+    const nameErr = validatePlaintextFilename(cleanFileName);
+    if (!nameErr.ok) {
+      return apiError(res, nameErr.error.status, nameErr.error.code, nameErr.error.message, req.requestId);
+    }
+  }
+
+  const { account, accessDenied, invalidId } = await resolveAuthorizedAccount(database, accountId.trim(), userId, req.isAdmin);
+  if (invalidId) return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid accountId', req.requestId);
+  if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
+  if (!account) return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Account not found', req.requestId);
+  if (!transferProviderType(account.accountType)) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Selected drive provider does not support uploads', req.requestId);
+  }
+
+  try {
+    const { parsed } = await resolveAndValidateExternalUrl(url.trim());
+    const initialDisplayName = cleanFileName || inferFileNameFromUrlAndHeaders(parsed);
+    const targetAccountName = String(account.name || account.email || (account.accountType === 'tgdrive' ? 'TG Drive' : 'Cloud Drive'));
+    const job = await enqueueTransferJob(
+      database,
+      {
+        userId: userId ? String(userId) : null,
+        isAdmin: Boolean(req.isAdmin),
+        accountId: String(account._id),
+        targetAccountId: String(account._id),
+        targetAccountName,
+        targetFolderId: folderCheck.folderId || 'root',
+        url: parsed.toString(),
+        fileName: cleanFileName || null,
+        displayName: initialDisplayName,
+      },
+      'remote_url_upload'
+    );
+    runJobWorker().catch(() => {});
+    return res.status(202).json({
+      success: true,
+      async: true,
+      jobId: job._id,
+      status: job.status,
+      job: publicJob(job),
+    });
+  } catch (err: any) {
+    const status = Number(err?.status) || 500;
+    if (status >= 500) console.error('Remote URL upload enqueue error:', err);
+    return apiError(
+      res,
+      status,
+      err?.code || STANDARD_ERROR_CODES.INTERNAL_ERROR,
+      status >= 500 ? 'Failed to start remote URL upload' : (err?.message || 'Invalid remote URL'),
+      req.requestId
+    );
+  }
+});
+
+// ─── Share (Files & Folders: Expiry, MaxDownloads, PIN, Revocation & 7-Point Validation) ─
 app.post('/api/share', requireAuth, async (req: any, res: any) => {
-  const { accountId, fileId, expiresAt: rawExpiresAt, expiresInHours, maxDownloads, pin, allowDownload = true } = req.body || {};
+  const {
+    accountId,
+    fileId,
+    folderId: explicitFolderId,
+    folderName: rawFolderName,
+    itemType,
+    expiresAt: rawExpiresAt,
+    expiresInHours,
+    maxDownloads,
+    pin,
+    allowDownload = true,
+  } = req.body || {};
   const userId   = req.userId;
   const database = req.db;
 
-  if (!isSafeProviderItemId(fileId)) {
-    return apiError(res, 400, 'BAD_REQUEST', 'Invalid file identifier', req.requestId);
-  }
-
-  const { account, accessDenied } = await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin);
+  const { account, accessDenied, invalidId } = await resolveAuthorizedAccount(database, accountId, userId, req.isAdmin);
+  if (invalidId) return apiError(res, 400, 'BAD_REQUEST', 'Invalid accountId', req.requestId);
   if (accessDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this account', req.requestId);
   if (!account) return res.status(404).json({ error: 'Account not found' });
 
@@ -3550,22 +3651,143 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
   const reqHost = req.get('host');
   const shareBase = envBase || (reqHost ? `${req.protocol}://${reqHost}` : '');
 
+  let expiresAt: Date | null = null;
+  if (rawExpiresAt) {
+    const parsed = new Date(rawExpiresAt);
+    if (!Number.isNaN(parsed.getTime())) expiresAt = parsed;
+  } else if (Number.isFinite(Number(expiresInHours)) && Number(expiresInHours) > 0) {
+    expiresAt = new Date(Date.now() + Number(expiresInHours) * 3600 * 1000);
+  }
+  const cleanMaxDownloads = Number.isFinite(Number(maxDownloads)) && Number(maxDownloads) > 0 ? Math.floor(Number(maxDownloads)) : null;
+  const cleanPin = typeof pin === 'string' && pin.trim() ? pin.trim().slice(0, 32) : null;
+
+  const rawItemId = typeof explicitFolderId === 'string' && explicitFolderId.trim()
+    ? explicitFolderId.trim()
+    : (typeof fileId === 'string' ? fileId.trim() : '');
+  const requestedFolderShare = itemType === 'folder'
+    || Boolean(explicitFolderId)
+    || (account.accountType === 'tgdrive' && rawItemId.startsWith('folder:'));
+
   try {
+    if (requestedFolderShare) {
+      let canonicalFolderId = '';
+      let resolvedFolderName = typeof rawFolderName === 'string' ? rawFolderName.trim().replace(/[\x00-\x1f\x7f]/g, '').slice(0, 120) : '';
+
+      if (account.accountType === 'tgdrive') {
+        const stripped = rawItemId.startsWith('folder:') ? rawItemId.slice('folder:'.length) : rawItemId;
+        const folderCheck = validateSafeFolderId(stripped || 'root');
+        if (!folderCheck.ok) {
+          return apiError(res, folderCheck.error.status, folderCheck.error.code, folderCheck.error.message, req.requestId);
+        }
+        canonicalFolderId = folderCheck.folderId === 'root' ? '' : folderCheck.folderId;
+        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+        if (canonicalFolderId) {
+          const folderDoc = await database.collection('tg_folders').findOne({ accountId: account._id, path: canonicalFolderId });
+          const hasFiles = folderDoc ? true : Boolean(await database.collection('tg_files').findOne({
+            accountId: account._id,
+            trashed: { $ne: true },
+            $or: [
+              { folder: canonicalFolderId },
+              { folder: { $regex: `^${escapeRegex(canonicalFolderId)}/` } },
+            ],
+          }));
+          if (!folderDoc && !hasFiles) {
+            return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Folder not found', req.requestId);
+          }
+          if (!resolvedFolderName) {
+            resolvedFolderName = canonicalFolderId.split('/').filter(Boolean).pop() || 'Shared Folder';
+          }
+        } else if (!resolvedFolderName) {
+          resolvedFolderName = String(account.name || 'TG Drive');
+        }
+      } else if (account.accountType === 'google') {
+        if (!rawItemId || (rawItemId !== 'root' && !isSafeProviderItemId(rawItemId))) {
+          return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid folder identifier', req.requestId);
+        }
+        canonicalFolderId = rawItemId;
+        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+        if (canonicalFolderId !== 'root') {
+          const drive = await getDriveClient(account.tokens || account.credentials, String(account._id));
+          const info = await drive.files.get({ fileId: canonicalFolderId, fields: 'id,name,mimeType,trashed' });
+          if (!info?.data || info.data.trashed === true || info.data.mimeType !== 'application/vnd.google-apps.folder') {
+            return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Folder not found', req.requestId);
+          }
+          if (!resolvedFolderName) resolvedFolderName = String(info.data.name || 'Shared Folder');
+        } else if (!resolvedFolderName) {
+          resolvedFolderName = String(account.name || account.email || 'Google Drive');
+        }
+      } else if (account.accountType === 'onedrive') {
+        if (!rawItemId || (rawItemId !== 'root' && !isSafeProviderItemId(rawItemId))) {
+          return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid folder identifier', req.requestId);
+        }
+        canonicalFolderId = rawItemId;
+        if (!isFolderWithinConfinement(req, canonicalFolderId)) {
+          return apiError(res, 403, 'TOKEN_SCOPE_DENIED', 'Access token is confined to a different root folder', req.requestId);
+        }
+        if (canonicalFolderId !== 'root') {
+          const c = await getOneDriveClient(account.tokens || account.credentials, String(account._id));
+          const item = await c.api(`/me/drive/items/${canonicalFolderId}`).get();
+          if (!item || item.deleted || !item.folder) {
+            return apiError(res, 404, STANDARD_ERROR_CODES.NOT_FOUND, 'Folder not found', req.requestId);
+          }
+          if (!resolvedFolderName) resolvedFolderName = String(item.name || 'Shared Folder');
+        } else if (!resolvedFolderName) {
+          resolvedFolderName = String(account.name || account.email || 'OneDrive');
+        }
+      } else {
+        return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Folder sharing is not supported for this account type', req.requestId);
+      }
+
+      const shareId = generateShareId();
+      await database.collection('shares').insertOne({
+        shareId,
+        shareType: 'folder',
+        userId: userId ? String(userId) : null,
+        accountId: account._id,
+        fileId: canonicalFolderId || 'root',
+        folderId: canonicalFolderId || 'root',
+        folderName: resolvedFolderName || 'Shared Folder',
+        itemName: resolvedFolderName || 'Shared Folder',
+        active: true,
+        revoked: false,
+        allowDownload: Boolean(allowDownload),
+        expiresAt,
+        maxDownloads: cleanMaxDownloads,
+        downloadCount: 0,
+        pin: cleanPin,
+        createdAt: new Date().toISOString(),
+      });
+      recordAuditEvent('share_created', {
+        userId: userId ? String(userId) : null,
+        accountId: String(account._id),
+        shareType: 'folder',
+        folderId: canonicalFolderId || 'root',
+        shareId,
+      });
+      return res.json({
+        success: true,
+        shareId,
+        shareType: 'folder',
+        folderName: resolvedFolderName || 'Shared Folder',
+        shareUrl: `${shareBase}/s/${shareId}`,
+        expiresAt: expiresAt ? expiresAt.toISOString() : null,
+        maxDownloads: cleanMaxDownloads,
+      });
+    }
+
+    if (!isSafeProviderItemId(fileId)) {
+      return apiError(res, 400, 'BAD_REQUEST', 'Invalid file identifier', req.requestId);
+    }
+
     const { meta, accessDenied: fileDenied } = await resolveFileMetadataForAccount(database, account, fileId, userId, req.isAdmin);
     if (fileDenied) return apiError(res, 403, 'ACCOUNT_ACCESS_DENIED', 'Access denied to this file', req.requestId);
     if (meta?.isEncrypted === true) {
       return apiError(res, 409, 'ENCRYPTED_SHARE_UNSUPPORTED', 'Encrypted file sharing is not supported', req.requestId);
     }
-
-    let expiresAt: Date | null = null;
-    if (rawExpiresAt) {
-      const parsed = new Date(rawExpiresAt);
-      if (!Number.isNaN(parsed.getTime())) expiresAt = parsed;
-    } else if (Number.isFinite(Number(expiresInHours)) && Number(expiresInHours) > 0) {
-      expiresAt = new Date(Date.now() + Number(expiresInHours) * 3600 * 1000);
-    }
-    const cleanMaxDownloads = Number.isFinite(Number(maxDownloads)) && Number(maxDownloads) > 0 ? Math.floor(Number(maxDownloads)) : null;
-    const cleanPin = typeof pin === 'string' && pin.trim() ? pin.trim().slice(0, 32) : null;
 
     if (account.accountType === 'tgdrive') {
       if (!meta) return res.status(404).json({ error: 'File not found' });
@@ -3582,9 +3804,11 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
         {
           $set: {
             shareId,
+            shareType: 'file',
             userId: userId ? String(userId) : null,
             accountId: account._id,
             fileId: String(meta._id),
+            itemName: meta.name || null,
             active: true,
             revoked: false,
             allowDownload: Boolean(allowDownload),
@@ -3601,15 +3825,17 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
         { upsert: true }
       );
       recordAuditEvent('share_created', { userId: userId ? String(userId) : null, accountId: String(account._id), fileId: String(meta._id), shareId });
-      return res.json({ success: true, shareId, shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
+      return res.json({ success: true, shareId, shareType: 'file', shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
     }
 
     const shareId = generateShareId();
     await database.collection('shares').insertOne({
       shareId,
+      shareType: 'file',
       userId: userId ? String(userId) : null,
       accountId: account._id,
       fileId,
+      itemName: meta?.name || null,
       active: true,
       revoked: false,
       allowDownload: Boolean(allowDownload),
@@ -3620,7 +3846,7 @@ app.post('/api/share', requireAuth, async (req: any, res: any) => {
       createdAt: new Date().toISOString(),
     });
     recordAuditEvent('share_created', { userId: userId ? String(userId) : null, accountId: String(account._id), fileId: String(fileId), shareId });
-    res.json({ success: true, shareId, shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
+    res.json({ success: true, shareId, shareType: 'file', shareUrl: `${shareBase}/s/${shareId}`, expiresAt: expiresAt ? expiresAt.toISOString() : null, maxDownloads: cleanMaxDownloads });
   } catch (err: any) {
     console.error('Share creation error:', err);
     res.status(500).json({ error: 'Failed to create share link' });
@@ -3638,6 +3864,8 @@ app.get('/api/shares', requireAuth, async (req: any, res: any) => {
   const shares = await database.collection('shares').find(query).sort({ createdAt: -1 }).limit(100).toArray();
   res.json(shares.map((s: any) => ({
     shareId: s.shareId,
+    shareType: s.shareType === 'folder' ? 'folder' : 'file',
+    itemName: s.folderName || s.itemName || null,
     accountId: String(s.accountId),
     fileId: String(s.fileId),
     active: s.active !== false && s.revoked !== true,
@@ -4062,7 +4290,12 @@ async function validatePublicShareState(
     return { ok: false, status: 404, message: 'Account disconnected or disabled' };
   }
 
-  // 6. Look up TG Drive metadata if applicable and verify not trashed
+  // 6. Folder shares skip single-file lookup
+  if (share.shareType === 'folder') {
+    return { ok: true, share, tgMeta: null, account };
+  }
+
+  // 7. Look up TG Drive metadata if applicable and verify not trashed
   let tgMeta: any = null;
   if (account.accountType === 'tgdrive') {
     if (ObjectId.isValid(String(share.fileId))) {
@@ -4080,6 +4313,46 @@ async function validatePublicShareState(
   }
 
   return { ok: true, share, tgMeta, account };
+}
+
+const SAFE_INLINE_IMAGE_MIMES = new Set([
+  'image/jpeg',
+  'image/jpg',
+  'image/png',
+  'image/webp',
+  'image/gif',
+  'image/avif',
+]);
+const PUBLIC_FOLDER_MAX_FILES = 500;
+const PUBLIC_FOLDER_ZIP_MAX_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
+
+async function claimPublicShareDownloadCount(
+  database: any,
+  share: any,
+  shareId: string,
+  clientIp: string,
+  parsedRange?: ReturnType<typeof parseHttpByteRange>,
+  isHead = false
+): Promise<boolean> {
+  if (isHead || !share) return true;
+  const isOffsetContinuation = parsedRange && parsedRange.kind === 'range' && parsedRange.start > 0;
+  if (isOffsetContinuation && hasActiveShareResumeGrant(shareId, clientIp)) {
+    return true;
+  }
+  const maxDl = share.maxDownloads ? Number(share.maxDownloads) : 0;
+  const filter: any = { _id: share._id, revoked: { $ne: true }, active: { $ne: false } };
+  if (maxDl > 0) filter.downloadCount = { $lt: maxDl };
+  const updateRes = await database.collection('shares').findOneAndUpdate(
+    filter,
+    { $inc: { downloadCount: 1 }, $set: { lastAccessedAt: new Date() } },
+    { returnDocument: 'after' }
+  );
+  const updated = updateRes && typeof updateRes === 'object' && 'value' in updateRes ? updateRes.value : updateRes;
+  if (!updated) return false;
+  if (!parsedRange || parsedRange.kind === 'none' || (parsedRange.kind === 'range' && parsedRange.start === 0)) {
+    grantShareResumeWindow(shareId, clientIp);
+  }
+  return true;
 }
 
 // ─── Public download (no auth, 7-point validation, HEAD + byte-range resume) ──
@@ -4100,6 +4373,10 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
         return apiError(res, check.status, check.code || STANDARD_ERROR_CODES.FORBIDDEN, check.message, req.requestId);
       }
       return res.status(check.status).send(check.message);
+    }
+
+    if (check.share?.shareType === 'folder') {
+      return res.redirect(302, `/api/public/download/${encodeURIComponent(shareId)}/zip`);
     }
 
     const { share, tgMeta, account } = check;
@@ -4295,6 +4572,289 @@ async function handlePublicDownloadRequest(req: any, res: any, isHead = false) {
 app.head('/api/public/download/:shareId', (req: any, res: any) => handlePublicDownloadRequest(req, res, true));
 app.get('/api/public/download/:shareId', (req: any, res: any) => handlePublicDownloadRequest(req, res, false));
 
+// ─── Public Folder Share: List Items (JSON) ──────────────────────────────────
+app.get('/api/public/share/:shareId/items', async (req: any, res: any) => {
+  const { shareId } = req.params;
+  const database = db || await connectToMongo();
+
+  if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
+    return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Invalid share link', req.requestId);
+  }
+
+  try {
+    const check = await validatePublicShareState(database, shareId, req, false);
+    if (!check.ok) {
+      if (check.retryAfterSec) res.setHeader('Retry-After', String(check.retryAfterSec));
+      return apiError(
+        res,
+        check.status || 403,
+        check.code || (check.status === 404 ? STANDARD_ERROR_CODES.NOT_FOUND : STANDARD_ERROR_CODES.FORBIDDEN),
+        check.message || 'Share access denied',
+        req.requestId
+      );
+    }
+    const { share, account } = check;
+    if (share?.shareType !== 'folder') {
+      return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'This share link is for a single file, not a folder', req.requestId);
+    }
+
+    const rootFolder = share.folderId && share.folderId !== 'root' ? String(share.folderId) : '';
+    const manifest = await collectAccountManifest(database, account, rootFolder, PUBLIC_FOLDER_MAX_FILES, false);
+    const visibleFiles = manifest.files.filter((f) => !f.isEncrypted);
+    const safeShareId = encodeURIComponent(shareId);
+    const allowDl = share.allowDownload !== false;
+
+    const filesOut = visibleFiles.map((f) => {
+      const cleanMime = String(f.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+      const isImage = SAFE_INLINE_IMAGE_MIMES.has(cleanMime);
+      const isVideo = cleanMime.startsWith('video/');
+      const dlUrl = `/api/public/download/${safeShareId}/file/${encodeURIComponent(f.id)}`;
+      return {
+        id: f.id,
+        name: f.name,
+        folderPath: f.folderPath,
+        relativePath: f.relativePath,
+        sizeBytes: f.sizeBytes,
+        mimeType: f.mimeType,
+        updatedAt: f.updatedAt,
+        isImage,
+        isVideo,
+        downloadUrl: allowDl ? dlUrl : null,
+        previewUrl: allowDl && isImage ? `${dlUrl}?inline=1` : null,
+      };
+    });
+
+    const totalBytes = filesOut.reduce((sum, f) => sum + Number(f.sizeBytes || 0), 0);
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.json({
+      shareId,
+      shareType: 'folder',
+      folderName: String(share.folderName || 'Shared Folder'),
+      allowDownload: allowDl,
+      expiresAt: share.expiresAt ? new Date(share.expiresAt).toISOString() : null,
+      maxDownloads: share.maxDownloads ?? null,
+      downloadCount: Number(share.downloadCount || 0),
+      totalFiles: filesOut.length,
+      totalBytes,
+      truncated: manifest.truncated,
+      folders: manifest.folders,
+      zipUrl: allowDl ? `/api/public/download/${safeShareId}/zip` : null,
+      files: filesOut,
+    });
+  } catch (err: any) {
+    console.error('Public folder items error:', err);
+    return apiError(res, 500, STANDARD_ERROR_CODES.INTERNAL_ERROR, 'Failed to load shared folder', req.requestId);
+  }
+});
+
+// ─── Public Folder Share: Download Single File Inside Folder (Confined) ──────
+async function handlePublicFolderFileDownload(req: any, res: any, isHead = false) {
+  const { shareId, fileId } = req.params;
+  const database = db || await connectToMongo();
+  const wantsInline = req.query?.inline === '1';
+
+  if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId) || !isSafeProviderItemId(fileId)) {
+    return res.status(400).send('Invalid share file request');
+  }
+
+  try {
+    const check = await validatePublicShareState(database, shareId, req, true);
+    if (!check.ok) {
+      if (check.retryAfterSec) res.setHeader('Retry-After', String(check.retryAfterSec));
+      recordAuditEvent('public_share_denied', { shareId, fileId, reason: check.message, status: check.status, ip: getClientIp(req) });
+      if (check.isJsonError) {
+        return apiError(res, check.status, check.code || STANDARD_ERROR_CODES.FORBIDDEN, check.message, req.requestId);
+      }
+      return res.status(check.status).send(check.message);
+    }
+
+    const { share, account } = check;
+    if (share?.shareType !== 'folder') {
+      return res.status(400).send('Share is not a folder');
+    }
+
+    // Strict confinement check: verify fileId actually resides within the shared folder subtree
+    const rootFolder = share.folderId && share.folderId !== 'root' ? String(share.folderId) : '';
+    const manifest = await collectAccountManifest(database, account, rootFolder, 2000, false);
+    const target = manifest.files.find((f) => f.id === String(fileId) && !f.isEncrypted);
+    if (!target) {
+      return res.status(404).send('File not found in shared folder');
+    }
+
+    const cleanMime = String(target.mimeType || 'application/octet-stream').split(';')[0].trim().toLowerCase();
+    const allowInlinePreview = wantsInline && SAFE_INLINE_IMAGE_MIMES.has(cleanMime);
+    const clientIp = getClientIp(req);
+
+    // Inline gallery thumbnails do not exhaust maxDownloads; explicit downloads do
+    if (!isHead && !allowInlinePreview) {
+      const ok = await claimPublicShareDownloadCount(database, share, shareId, clientIp, undefined, false);
+      if (!ok) return res.status(410).send('Share download limit reached');
+      recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), fileId: target.id, ip: clientIp });
+    }
+
+    const downloadSlot = acquireUserDownloadSlot(`ip:${clientIp}`);
+    if (!downloadSlot.ok) {
+      return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many concurrent downloads', req.requestId, true);
+    }
+    res.once('close', downloadSlot.release);
+    res.once('finish', downloadSlot.release);
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Accel-Buffering', 'no');
+    res.setHeader('Cache-Control', allowInlinePreview ? 'private, max-age=300' : 'private, no-cache, no-transform');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+
+    const safeHeaders = resolveSafeDownloadHeaders(target.mimeType, allowInlinePreview, false);
+    res.setHeader('Content-Type', safeHeaders.contentType);
+    res.setHeader(
+      'Content-Disposition',
+      buildSafeContentDisposition(allowInlinePreview ? 'inline' : 'attachment', target.name)
+    );
+    if (target.sizeBytes > 0) {
+      res.setHeader('Content-Length', String(target.sizeBytes));
+    }
+    if (isHead) {
+      return res.status(200).end();
+    }
+
+    if (account.accountType === 'tgdrive' && ObjectId.isValid(target.id)) {
+      const tgDoc = await database.collection('tg_files').findOne({ _id: new ObjectId(target.id), accountId: account._id });
+      if (!tgDoc || tgDoc.trashed === true || tgDoc.isEncrypted === true) {
+        return res.status(404).send('File not found');
+      }
+      if (tgDoc.isNote === true && typeof tgDoc.textContent === 'string') {
+        const buf = Buffer.from(tgDoc.textContent, 'utf8');
+        res.setHeader('Content-Length', String(buf.length));
+        return res.status(200).end(buf);
+      }
+      await tgStreamFile(tgDoc.messageId, account.channelId, req, res, tgDoc);
+      return;
+    }
+
+    let aborted = false;
+    res.on('close', () => { aborted = true; });
+    const srcStream = await openProviderFileReadStream(
+      database,
+      account,
+      { fileId: target.id, entryPath: target.name, sizeBytes: target.sizeBytes },
+      account.userId ? String(account.userId) : null,
+      true,
+      () => aborted
+    );
+    pipeUpstreamWithAbort(srcStream, req, res);
+  } catch (err: any) {
+    console.error('Public folder file download error:', err);
+    if (!res.headersSent) res.status(500).send('Download failed');
+  }
+}
+
+app.head('/api/public/download/:shareId/file/:fileId', (req: any, res: any) => handlePublicFolderFileDownload(req, res, true));
+app.get('/api/public/download/:shareId/file/:fileId', (req: any, res: any) => handlePublicFolderFileDownload(req, res, false));
+
+// ─── Public Folder Share: Download All as ZIP ────────────────────────────────
+app.get('/api/public/download/:shareId/zip', async (req: any, res: any) => {
+  const { shareId } = req.params;
+  const database = db || await connectToMongo();
+
+  if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
+    return res.status(400).send('Invalid share link');
+  }
+
+  try {
+    const check = await validatePublicShareState(database, shareId, req, true);
+    if (!check.ok) {
+      if (check.retryAfterSec) res.setHeader('Retry-After', String(check.retryAfterSec));
+      recordAuditEvent('public_share_denied', { shareId, reason: check.message, status: check.status, ip: getClientIp(req) });
+      if (check.isJsonError) {
+        return apiError(res, check.status, check.code || STANDARD_ERROR_CODES.FORBIDDEN, check.message, req.requestId);
+      }
+      return res.status(check.status).send(check.message);
+    }
+
+    const { share, account } = check;
+    if (share?.shareType !== 'folder') {
+      return res.status(400).send('Share is not a folder');
+    }
+
+    const rootFolder = share.folderId && share.folderId !== 'root' ? String(share.folderId) : '';
+    const manifest = await collectAccountManifest(database, account, rootFolder, PUBLIC_FOLDER_MAX_FILES, false);
+    const visibleFiles = manifest.files.filter((f) => !f.isEncrypted);
+    if (visibleFiles.length === 0) {
+      return apiError(res, 400, STANDARD_ERROR_CODES.BAD_REQUEST, 'Shared folder has no downloadable files', req.requestId);
+    }
+    const totalBytes = visibleFiles.reduce((sum, f) => sum + Number(f.sizeBytes || 0), 0);
+    if (totalBytes > PUBLIC_FOLDER_ZIP_MAX_BYTES) {
+      return apiError(res, 413, STANDARD_ERROR_CODES.BAD_REQUEST, 'Shared folder exceeds the 2 GB ZIP download limit', req.requestId);
+    }
+
+    const clientIp = getClientIp(req);
+    const downloadSlot = acquireUserDownloadSlot(`ip:${clientIp}`);
+    if (!downloadSlot.ok) {
+      return apiError(res, 429, STANDARD_ERROR_CODES.RATE_LIMITED, 'Too many concurrent downloads', req.requestId, true);
+    }
+    res.once('close', downloadSlot.release);
+    res.once('finish', downloadSlot.release);
+
+    const claimed = await claimPublicShareDownloadCount(database, share, shareId, clientIp, undefined, false);
+    if (!claimed) {
+      return res.status(410).send('Share download limit reached');
+    }
+    recordAuditEvent('public_share_downloaded', { shareId, accountId: String(account._id), shareType: 'folder_zip', fileCount: visibleFiles.length, ip: clientIp });
+
+    const safeZipName = `${normalizeSafeFilename(share.folderName || `folder_${shareId}`, `folder_${shareId}`).replace(/\.zip$/i, '')}.zip`;
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Content-Security-Policy', "sandbox; default-src 'none'");
+    res.setHeader('Content-Disposition', buildSafeContentDisposition('attachment', safeZipName));
+
+    let clientAborted = false;
+    const archive = new ZipArchive({ zlib: { level: 5 } });
+    archive.on('error', () => {
+      clientAborted = true;
+      if (!res.headersSent) res.status(500).end();
+      else res.destroy();
+    });
+    res.on('close', () => {
+      clientAborted = true;
+      try { archive.abort(); } catch { /* ignore */ }
+    });
+    archive.pipe(res);
+
+    const usedPaths = new Set<string>();
+    for (const f of visibleFiles) {
+      if (clientAborted) break;
+      const rawRel = (f.relativePath || f.name || 'file').replace(/^\/+/, '');
+      let entryName = rawRel;
+      if (usedPaths.has(entryName)) {
+        const dotIdx = entryName.lastIndexOf('.');
+        const stem = dotIdx > 0 ? entryName.slice(0, dotIdx) : entryName;
+        const ext = dotIdx > 0 ? entryName.slice(dotIdx) : '';
+        let n = 2;
+        while (usedPaths.has(`${stem} (${n})${ext}`) && n < 10000) n++;
+        entryName = `${stem} (${n})${ext}`;
+      }
+      usedPaths.add(entryName);
+
+      try {
+        const fileStream = await openProviderFileReadStream(
+          database,
+          account,
+          { fileId: f.id, entryPath: entryName, sizeBytes: f.sizeBytes },
+          account.userId ? String(account.userId) : null,
+          true,
+          () => clientAborted
+        );
+        await waitForEntryStreamAppended(archive, fileStream, entryName);
+      } catch { /* skip unreadable file */ }
+    }
+    await archive.finalize();
+  } catch (err: any) {
+    console.error('Public folder ZIP download error:', err);
+    if (!res.headersSent) res.status(500).send('Failed to build folder archive');
+  }
+});
+
 // ─── Public share PIN unlock (sets signed HttpOnly unlock cookie) ─────────────
 app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb' }), async (req: any, res: any) => {
   const { shareId } = req.params;
@@ -4368,9 +4928,10 @@ app.post('/s/:shareId/unlock', express.urlencoded({ extended: false, limit: '8kb
 });
 
 // ─── Public share page (7-point validation) ───────────────────────────────────
-app.get('/s/:shareId', async (req: any, res: any) => {
+app.get('/s/:shareId', async (req: any, res: any, next: any) => {
   const { shareId } = req.params;
   const database    = db || await connectToMongo();
+  const baseCspHeader = String(res.getHeader('Content-Security-Policy') || '');
 
   if (typeof shareId !== 'string' || !/^[A-Za-z0-9_-]{4,64}$/.test(shareId)) {
     return res.status(400).send('Invalid share link');
@@ -4393,6 +4954,24 @@ app.get('/s/:shareId', async (req: any, res: any) => {
     }
 
     const { share, tgMeta, account } = check;
+    if (share?.shareType === 'folder') {
+      const acceptHeader = String(req.headers?.accept || '');
+      const wantsHtml = acceptHeader.includes('text/html') && !acceptHeader.includes('application/json');
+      if (wantsHtml && process.env.CLOUDYTE_TEST_MODE !== '1') {
+        if (baseCspHeader) res.setHeader('Content-Security-Policy', baseCspHeader);
+        return next();
+      }
+      const rootFolder = share.folderId && share.folderId !== 'root' ? String(share.folderId) : '';
+      const manifest = await collectAccountManifest(database, account, rootFolder, PUBLIC_FOLDER_MAX_FILES, false);
+      const visibleFiles = manifest.files.filter((f) => !f.isEncrypted);
+      return res.type('html').send(buildFolderSharePage(
+        String(share.folderName || 'Shared Folder'),
+        visibleFiles,
+        shareId,
+        share.allowDownload !== false
+      ));
+    }
+
     if (tgMeta) {
       if (tgMeta.isEncrypted === true) {
         return apiError(res, 409, 'ENCRYPTED_SHARE_UNSUPPORTED', 'Encrypted file sharing is not supported', req.requestId);
@@ -4527,6 +5106,70 @@ function buildSharePinFormPage(shareId: string, errorMessage?: string) {
             <button type="submit">Unlock File</button>
           </form>
           <p class="footer">Shared via Cloudyte</p>
+        </div>
+      </body>
+    </html>`;
+}
+
+function buildFolderSharePage(
+  folderName: string,
+  files: Array<{ id: string; name: string; relativePath: string; sizeBytes: number; mimeType: string }>,
+  shareId: string,
+  allowDownload: boolean
+) {
+  const safeShareId = encodeURIComponent(shareId);
+  const totalBytes = files.reduce((sum, f) => sum + Number(f.sizeBytes || 0), 0);
+  const fmtBytes = (n: number) => {
+    if (!n) return '0 B';
+    const units = ['B', 'KB', 'MB', 'GB'];
+    const i = Math.min(units.length - 1, Math.floor(Math.log(n) / Math.log(1024)));
+    return `${(n / (1024 ** i)).toFixed(i === 0 ? 0 : 1)} ${units[i]}`;
+  };
+  const rows = files.map((f) => {
+    const dlHref = `/api/public/download/${safeShareId}/file/${encodeURIComponent(f.id)}`;
+    return `<div class="row">
+      <div class="info">
+        <div class="name">${escapeHTML(f.relativePath || f.name)}</div>
+        <div class="sub">${escapeHTML(fmtBytes(f.sizeBytes))} &middot; ${escapeHTML(f.mimeType || 'file')}</div>
+      </div>
+      ${allowDownload ? `<a class="dl" href="${escapeHTML(dlHref)}">Download</a>` : ''}
+    </div>`;
+  }).join('');
+
+  return `<!DOCTYPE html>
+    <html lang="en">
+      <head>
+        <meta charset="utf-8" />
+        <title>${escapeHTML(folderName)} - Cloudyte Folder Share</title>
+        <meta name="viewport" content="width=device-width, initial-scale=1" />
+        <style>
+          *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
+          body { background: #020617; color: #f8fafc; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; min-height: 100vh; padding: 32px 20px; }
+          .wrap { max-width: 820px; margin: 0 auto; display: flex; flex-direction: column; gap: 20px; }
+          .top { display: flex; align-items: center; justify-content: space-between; gap: 16px; flex-wrap: wrap; border-bottom: 1px solid #1e293b; padding-bottom: 16px; }
+          h1 { font-size: 22px; font-weight: 800; }
+          .meta { color: #94a3b8; font-size: 13px; margin-top: 4px; font-variant-numeric: tabular-nums; }
+          .zip { background: #ffffff; color: #020617; padding: 10px 18px; border-radius: 12px; font-weight: 700; font-size: 13px; text-decoration: none; white-space: nowrap; }
+          .list { border: 1px solid #1e293b; border-radius: 16px; overflow: hidden; background: #0f172a; }
+          .row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 14px 18px; border-bottom: 1px solid #1e293b; }
+          .row:last-child { border-bottom: none; }
+          .info { min-width: 0; }
+          .name { font-size: 14px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+          .sub { font-size: 12px; color: #94a3b8; margin-top: 2px; font-variant-numeric: tabular-nums; }
+          .dl { color: #818cf8; font-size: 13px; font-weight: 600; text-decoration: none; white-space: nowrap; }
+          .empty { padding: 40px 20px; text-align: center; color: #94a3b8; font-size: 14px; }
+        </style>
+      </head>
+      <body>
+        <div class="wrap">
+          <div class="top">
+            <div>
+              <h1>${escapeHTML(folderName)}</h1>
+              <div class="meta">${files.length} ${files.length === 1 ? 'file' : 'files'} &middot; ${escapeHTML(fmtBytes(totalBytes))}</div>
+            </div>
+            ${allowDownload && files.length > 0 ? `<a class="zip" href="/api/public/download/${escapeHTML(safeShareId)}/zip">Download All ZIP</a>` : ''}
+          </div>
+          <div class="list">${rows || '<div class="empty">This shared folder is empty.</div>'}</div>
         </div>
       </body>
     </html>`;

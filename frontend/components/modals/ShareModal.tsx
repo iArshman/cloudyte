@@ -28,10 +28,15 @@ export default function ShareModal({
   const [createdShare, setCreatedShare] = useState<{
     shareId: string;
     shareUrl: string;
+    directDownloadUrl?: string | null;
+    shareType?: 'file' | 'folder';
     expiresAt: string | null;
     maxDownloads: number | null;
   } | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedDirect, setCopiedDirect] = useState(false);
+
+  const isFolder = Boolean(file && (file.type === 'folder' || file.isFolder));
 
   useEffect(() => {
     if (isOpen) {
@@ -42,6 +47,7 @@ export default function ShareModal({
       setError(null);
       setCreatedShare(null);
       setCopied(false);
+      setCopiedDirect(false);
     }
   }, [isOpen, file?.id]);
 
@@ -54,8 +60,13 @@ export default function ShareModal({
       const payload: Record<string, any> = {
         accountId,
         fileId: file.id,
+        itemType: isFolder ? 'folder' : 'file',
         allowDownload,
       };
+      if (isFolder) {
+        payload.folderId = file.id;
+        payload.folderName = file.name;
+      }
       if (expiresInHours.trim()) {
         const hrs = Number(expiresInHours);
         if (Number.isFinite(hrs) && hrs > 0) payload.expiresInHours = hrs;
@@ -75,15 +86,21 @@ export default function ShareModal({
       if (!res.ok || !data.shareUrl) {
         throw new Error(data.error || 'Failed to create share link');
       }
+      const computedDirectUrl = allowDownload
+        ? data.downloadUrl ||
+          `${window.location.origin}/api/public/download/${encodeURIComponent(data.shareId)}${isFolder ? '/zip' : ''}`
+        : null;
       setCreatedShare({
         shareId: data.shareId,
         shareUrl: data.shareUrl,
+        directDownloadUrl: computedDirectUrl,
+        shareType: data.shareType || (isFolder ? 'folder' : 'file'),
         expiresAt: data.expiresAt || null,
         maxDownloads: data.maxDownloads ?? null,
       });
       await navigator.clipboard.writeText(data.shareUrl).catch(() => {});
       setCopied(true);
-      onToast('Share link created and copied to clipboard');
+      onToast(isFolder ? 'Folder share link created and copied' : 'Share link created and copied to clipboard');
     } catch (err: any) {
       setError(err.message || 'Share failed');
     } finally {
@@ -97,6 +114,14 @@ export default function ShareModal({
     setCopied(true);
     setTimeout(() => setCopied(false), 2000);
     onToast('Share link copied');
+  };
+
+  const copyDirectLink = async () => {
+    if (!createdShare?.directDownloadUrl) return;
+    await navigator.clipboard.writeText(createdShare.directDownloadUrl).catch(() => {});
+    setCopiedDirect(true);
+    setTimeout(() => setCopiedDirect(false), 2000);
+    onToast(createdShare.shareType === 'folder' ? 'Direct ZIP link copied' : 'Direct download link copied');
   };
 
   return (
@@ -123,9 +148,11 @@ export default function ShareModal({
                   <Share2 size={18} />
                 </div>
                 <div className="min-w-0">
-                  <h2 className="text-lg font-extrabold text-[var(--tx)] tracking-tight">Share File</h2>
+                  <h2 className="text-lg font-extrabold text-[var(--tx)] tracking-tight">
+                    {isFolder ? 'Share Folder' : 'Share File'}
+                  </h2>
                   <p className="text-xs text-[var(--sub)] truncate mt-0.5 tabular-nums">
-                    {file.name} · {file.size}
+                    {file.name}{isFolder ? ' · Public gallery & ZIP' : file.size ? ` · ${file.size}` : ''}
                   </p>
                 </div>
               </div>
@@ -153,7 +180,9 @@ export default function ShareModal({
               ) : createdShare ? (
                 <div className="space-y-4">
                   <div className="p-4 rounded-2xl bg-[var(--bg)] border border-[var(--bd)] space-y-2">
-                    <label className="text-xs font-semibold text-[var(--sub)]">Public Share URL</label>
+                    <label className="text-xs font-semibold text-[var(--sub)]">
+                      {createdShare.shareType === 'folder' ? 'Public Folder Gallery URL' : 'Public Share URL'}
+                    </label>
                     <div className="flex items-center gap-2">
                       <input
                         type="text"
@@ -171,6 +200,30 @@ export default function ShareModal({
                       </button>
                     </div>
                   </div>
+
+                  {createdShare.directDownloadUrl && !pin.trim() && (
+                    <div className="p-4 rounded-2xl bg-[var(--bg)] border border-[var(--bd)] space-y-2">
+                      <label className="text-xs font-semibold text-[var(--sub)]">
+                        {createdShare.shareType === 'folder' ? 'Direct Download All ZIP URL' : 'Direct Download URL'}
+                      </label>
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          readOnly
+                          value={createdShare.directDownloadUrl}
+                          className="flex-1 h-10 bg-[var(--sf)] border border-[var(--bd)] rounded-xl px-3.5 text-xs font-mono text-[var(--tx)] outline-none"
+                        />
+                        <button
+                          type="button"
+                          onClick={copyDirectLink}
+                          className="px-3.5 h-10 rounded-full border border-[var(--bd)] bg-[var(--sf)] hover:bg-[var(--hover)] text-[var(--tx)] text-xs font-semibold flex items-center gap-1.5 whitespace-nowrap shrink-0 transition-all active:scale-[0.97]"
+                        >
+                          {copiedDirect ? <Check size={14} /> : <Copy size={14} />}
+                          <span>{copiedDirect ? 'Copied' : 'Copy'}</span>
+                        </button>
+                      </div>
+                    </div>
+                  )}
 
                   <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1 text-xs text-[var(--sub)] tabular-nums">
                     <span>
@@ -259,8 +312,14 @@ export default function ShareModal({
 
                   <label className="flex items-center justify-between p-3.5 rounded-2xl bg-[var(--bg)] border border-[var(--bd)] cursor-pointer">
                     <div>
-                      <p className="text-xs font-semibold text-[var(--tx)]">Allow direct file downloads</p>
-                      <p className="text-[11px] text-[var(--sub)]">Turn off to restrict to landing page metadata only</p>
+                      <p className="text-xs font-semibold text-[var(--tx)]">
+                        {isFolder ? 'Allow file & ZIP downloads' : 'Allow direct file downloads'}
+                      </p>
+                      <p className="text-[11px] text-[var(--sub)]">
+                        {isFolder
+                          ? 'Turn off to let visitors browse file names without downloading'
+                          : 'Turn off to restrict to landing page metadata only'}
+                      </p>
                     </div>
                     <input
                       type="checkbox"

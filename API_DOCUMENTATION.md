@@ -671,6 +671,32 @@ Recommended for large files and interrupted networks:
 7. **Cancel Session:** `DELETE /api/upload-sessions/:sessionId` (or `POST /api/upload-sessions/:sessionId/cancel`)
    - Marks the session `cancelled` and immediately unlinks staged temp files.
 
+#### 6.4.3 Upload from Remote URL (`POST /api/upload-from-url`)
+Server-side remote file fetch ("URL upload / remote leech") that streams any public `http://` or `https://` file directly into Google Drive, OneDrive, or Telegram Drive via a tracked background job (`remote_url_upload`) without using client upload bandwidth.
+- **Method & Route:** `POST /api/upload-from-url`
+- **Auth Required:** Yes (`write` scope; enforces PAT `accountId` and `rootFolderId` confinement)
+- **SSRF & Security Controls:** Validates URL scheme (`http:`/`https:` only), blocks embedded credentials, resolves DNS and blocks all private, loopback, link-local, metadata (`169.254.169.254`), and RFC1918/ULA IP ranges on both initial request and every redirect hop (max 3 hops) with DNS-pinned sockets, enforces temp disk headroom and size limits, and supports live cancellation via `POST /api/jobs/:jobId/cancel`.
+- **Request Body (JSON):**
+  ```json
+  {
+    "accountId": "65d8a1f2e4b0111111111111",
+    "url": "https://example.com/archive.zip",
+    "fileName": "custom-name.zip",
+    "folderId": "root"
+  }
+  ```
+- **Response (`202 Accepted`):**
+  ```json
+  {
+    "success": true,
+    "async": true,
+    "jobId": "job_...",
+    "status": "queued",
+    "job": { "id": "job_...", "type": "remote_url_upload", "status": "queued", "progressPct": 0 }
+  }
+  ```
+  Poll `GET /api/jobs/:jobId` for real-time stage (`downloading`, `uploading`, `finalizing`), `bytesProcessed`, `totalBytes`, and `progressPct`, or cancel via `POST /api/jobs/:jobId/cancel`.
+
 ### 6.5 Download or Stream File (`GET` & `HEAD`)
 Streams or downloads a file from any linked drive (Telegram, Google Drive, OneDrive).
 - **Method & Route:** `GET /api/download/:accountId/:fileId` and `HEAD /api/download/:accountId/:fileId`
@@ -910,14 +936,15 @@ Files are private by default — uploading or copying a file never creates a pub
 6. Linked storage account exists and is active
 7. Underlying file still exists on the provider and is **neither trashed nor permanently deleted**
 
-### 8.1 Create Public Share Link
-Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file with optional expiration, download cap, and PIN protection.
+### 8.1 Create Public Share Link (File or Folder)
+Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file **or entire folder** (across Google Drive, OneDrive, or Telegram Drive) with optional expiration, download cap, and PIN protection.
 - **Method & Route:** `POST /api/share`
 - **Auth Required:** Yes (`share` scope; enforces PAT `accountId` and `rootFolderId` confinement)
 - **Request Body (JSON):**
   ```json
   {
     "accountId": "65d8a1f2e4b0111111111111",
+    "itemType": "file",
     "fileId": "65d8a2b5e4b0222222222222",
     "expiresInHours": 48,
     "maxDownloads": 10,
@@ -925,12 +952,15 @@ Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file
     "allowDownload": true
   }
   ```
+  - For **Folder Sharing**, pass `"itemType": "folder"` with `"folderId"` (or `fileId` set to the folder ID, e.g. `folder:Photos` on TG Drive or the provider folder ID on Google Drive/OneDrive) and optional `"folderName"`.
 - **Response (200 OK):**
   ```json
   {
     "success": true,
     "shareId": "1Dr6wDP0dUX4WIIya26gFQ",
+    "shareType": "folder",
     "shareUrl": "https://your-domain.com/s/1Dr6wDP0dUX4WIIya26gFQ",
+    "downloadUrl": "https://your-domain.com/api/public/download/1Dr6wDP0dUX4WIIya26gFQ/zip",
     "expiresAt": "2026-11-20T09:00:00.000Z",
     "maxDownloads": 10
   }
@@ -938,21 +968,32 @@ Generates a 128-bit URL-safe shareable URL (22 chars) for any non-encrypted file
 
 ### 8.2 List & Revoke Public Shares
 - **List Active Shares:** `GET /api/shares`
-  - Returns the authenticated user's active shares (filtered to confined `accountId` when called with an account-confined PAT): `{ shareId, accountId, fileId, active, allowDownload, expiresAt, maxDownloads, downloadCount, hasPin, createdAt }`.
+  - Returns the authenticated user's active shares (filtered to confined `accountId` when called with an account-confined PAT): `{ shareId, shareType, itemName, accountId, fileId, active, allowDownload, expiresAt, maxDownloads, downloadCount, hasPin, createdAt }`.
 - **Revoke Share:** `DELETE /api/share/:shareId`
-  - Verifies share ownership (or admin) and marks the share as revoked (`revoked: true`, `revokedAt`) so `/s/:shareId` and `/api/public/download/:shareId` immediately return `410 Gone` (`200 OK`: `{ "success": true, "revokedShareId": "..." }`).
+  - Verifies share ownership (or admin) and marks the share as revoked (`revoked: true`, `revokedAt`) so `/s/:shareId`, `/api/public/share/:shareId/items`, and all `/api/public/download/:shareId*` routes immediately return `410 Gone` (`200 OK`: `{ "success": true, "revokedShareId": "..." }`).
 
 ### 8.3 Public Direct Download (`GET` & `HEAD`)
-Direct binary file stream for shared files (no auth required; pass `X-Share-Pin: <pin>` header or unlock via `POST /s/:shareId/unlock` cookie if PIN-protected).
+Direct binary file stream for shared files (no auth required; pass `X-Share-Pin: <pin>` header or unlock via `POST /s/:shareId/unlock` cookie if PIN-protected). For folder shares, `/api/public/download/:shareId` redirects to `/api/public/download/:shareId/zip`.
 - **Method & Route:** `GET /api/public/download/:shareId` and `HEAD /api/public/download/:shareId`
 - **Auth Required:** No
 - **Response:** Uncompressed binary file stream with exact `Content-Length`, `Accept-Ranges: bytes`, `ETag`, `Cache-Control: private, no-cache, no-transform`, `Content-Security-Policy: sandbox; default-src 'none'`, and safe RFC 6266 `Content-Disposition: attachment`. Supports `HEAD` metadata probes (non-counting) and HTTP `Range` (`206` / `If-Range` / `416`) pause/resume. `maxDownloads` is incremented atomically per download; legitimate mid-file resume chunks from a client that already started at offset `0` within the active resume window do not double-count, while cold `Range: bytes=1-` requests are counted against `maxDownloads`.
 
-### 8.4 Public Share Landing Page & PIN Unlock
-HTML preview and download web page for end users.
+### 8.4 Public Folder Share Endpoints (Gallery, Subfolder Browse & Download All ZIP)
+When a share has `shareType: "folder"`, visitors can browse subfolders, preview images inline, download individual files, or download the entire folder as a single ZIP archive (encrypted zero-knowledge files are automatically excluded, and strict folder confinement blocks IDOR access to files outside the shared subtree):
+- **List Shared Folder Items:** `GET /api/public/share/:shareId/items`
+  - **Auth Required:** No (requires PIN unlock cookie or `X-Share-Pin` header if PIN-protected)
+  - **Response (`200 OK`):** Returns `{ shareId, shareType: "folder", folderName, allowDownload, expiresAt, maxDownloads, downloadCount, totalFiles, totalBytes, truncated, folders, zipUrl, files }` (up to 500 unencrypted files; zero internal account or user IDs exposed).
+- **Download or Preview Single File in Shared Folder:** `GET /api/public/download/:shareId/file/:fileId` (and `HEAD`)
+  - Verifies `:fileId` belongs strictly inside the shared folder manifest (returns `404` otherwise).
+  - Pass `?inline=1` to render safe raster images (`jpeg`, `png`, `webp`, `gif`, `avif`) inline in the gallery without consuming `maxDownloads`. Explicit file downloads send `Content-Disposition: attachment`, sandbox CSP, and atomically increment `downloadCount`.
+- **Download Entire Shared Folder as ZIP:** `GET /api/public/download/:shareId/zip`
+  - Streams up to 500 unencrypted files (max 2 GiB) directly as `application/zip` with deduplicated safe entry paths, `Content-Disposition: attachment`, sandbox CSP, and atomic `maxDownloads` enforcement.
+
+### 8.5 Public Share Landing Page & PIN Unlock
+Interactive folder gallery (for folder shares) or HTML preview/download page (for single-file shares) for end users.
 - **Method & Route:** `GET /s/:shareId` and `POST /s/:shareId/unlock`
 - **Auth Required:** No
-- **Response:** Self-contained HTML landing page styled with inline CSS (no external CDN scripts, strict `Content-Security-Policy: default-src 'none'; style-src 'unsafe-inline'; img-src 'self' https: data:; form-action 'self'; frame-ancestors 'none'; base-uri 'none'`), escaped file metadata, and a direct download button without exposing internal account or file IDs. For PIN-protected shares, browser visits render an inline PIN entry form that posts to `POST /s/:shareId/unlock` (rate-limited after 10 failed attempts per share/IP) and sets a short-lived HMAC-signed `HttpOnly` unlock cookie; API clients can pass `X-Share-Pin: <pin>` directly or `POST /s/:shareId/unlock` with `{ "pin": "..." }`.
+- **Response:** Single-file shares serve a self-contained HTML landing page with strict CSP and escaped metadata; unlocked folder shares mount the interactive Cloudyte Folder Gallery UI (with subfolder breadcrumbs, search, media filters, grid/list toggle, image lightbox, and one-click Download All ZIP). For PIN-protected shares, browser visits render an inline PIN entry form that posts to `POST /s/:shareId/unlock` (rate-limited after 10 failed attempts per share/IP) and sets a short-lived HMAC-signed `HttpOnly` unlock cookie; API clients can pass `X-Share-Pin: <pin>` directly or `POST /s/:shareId/unlock` with `{ "pin": "..." }`.
 
 ---
 

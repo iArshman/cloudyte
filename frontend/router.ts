@@ -1,4 +1,4 @@
-export type AppPage = 'drive' | 'settings' | 'jobs' | 'admin' | 'temp';
+export type AppPage = 'drive' | 'settings' | 'jobs' | 'admin' | 'temp' | 'public-share';
 export type SettingsTab = 'general' | 'accounts' | 'sessions' | 'tokens' | 'shares';
 export type AdminTab = 'overview' | 'metrics' | 'audit';
 export type OverlayModal = 'link-account' | 'tg-drive' | 'move' | 'copy' | null;
@@ -14,6 +14,7 @@ export interface AppRouteState {
   accountId: string | null;
   folderId: string | null;
   tempRoomCode: string | null;
+  publicShareId: string | null;
   trash: boolean;
   settingsTab: SettingsTab;
   adminTab: AdminTab;
@@ -57,6 +58,7 @@ export function parseAppLocation(
     accountId: params.get('account') || null,
     folderId: null,
     tempRoomCode: null,
+    publicShareId: null,
     trash: false,
     settingsTab: 'general',
     adminTab: 'overview',
@@ -107,6 +109,12 @@ export function parseAppLocation(
     return state;
   }
 
+  if (segments[0] === 's' && segments[1]) {
+    state.page = 'public-share';
+    state.publicShareId = segments[1];
+    return state;
+  }
+
   if (segments[0] === 'admin') {
     state.page = 'admin';
     if (segments[1] === 'users' && segments[2]) {
@@ -145,6 +153,9 @@ export function buildAppUrl(route: Partial<AppRouteState>): string {
     if (route.accountId) params.set('account', route.accountId);
   } else if (page === 'temp') {
     pathname = route.tempRoomCode ? `/drop/${encodeURIComponent(route.tempRoomCode)}` : '/drop';
+  } else if (page === 'public-share' && route.publicShareId) {
+    pathname = `/s/${encodeURIComponent(route.publicShareId)}`;
+    return pathname;
   } else if (page === 'admin') {
     if (route.adminUserId) {
       pathname = `/admin/users/${encodeURIComponent(route.adminUserId)}`;

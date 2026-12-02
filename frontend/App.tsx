@@ -4,7 +4,7 @@ import {
   LogOut, Cloud, HardDrive, X, RefreshCw, Check, CheckCircle2, LayoutGrid, 
   List as ListIcon, Info, Moon, Sun, Eye, Settings, MoreVertical, MoreHorizontal, 
   Share2, Send, ArrowLeft, ArrowUp, ArrowDown, ExternalLink, Archive, FileArchive, Copy,
-  Upload, ArrowLeftRight, Shield, SlidersHorizontal, AlertTriangle, UploadCloud, FolderOpen, Pause, Play, ChevronUp, Inbox
+  Upload, ArrowLeftRight, Shield, SlidersHorizontal, AlertTriangle, UploadCloud, FolderOpen, Pause, Play, ChevronUp, Inbox, Globe
 } from 'lucide-react';
 import { motion, AnimatePresence } from 'motion/react';
 import { saveAs } from 'file-saver';
@@ -12,10 +12,12 @@ import { saveAs } from 'file-saver';
 import ConfirmModal from "./components/modals/ConfirmModal";
 import PromptModal from "./components/modals/PromptModal";
 import ShareModal from "./components/modals/ShareModal";
+import UploadFromUrlModal from "./components/modals/UploadFromUrlModal";
 import SecuritySettingsTabs from "./components/modals/SecuritySettingsTabs";
 import JobsDrawer from "./components/modals/JobsDrawer";
 import AdminObservabilityPanel from "./components/modals/AdminObservabilityPanel";
 import TempDropView from "./components/TempDropView";
+import PublicFolderShareView from "./components/PublicFolderShareView";
 import DetailRow from "./components/DetailRow";
 import FileIcon from "./components/FileIcon";
 import TelegramIcon from "./components/Icons/TelegramIcon";
@@ -177,6 +179,10 @@ export default function App() {
   const [isJobsDrawerOpen, setIsJobsDrawerOpen] = useState(initialRoute.page === 'jobs');
   const [isTempDropOpen, setIsTempDropOpen] = useState(initialRoute.page === 'temp');
   const [tempRoomCode, setTempRoomCode] = useState<string | null>(initialRoute.tempRoomCode);
+  const [publicShareId] = useState<string | null>(
+    initialRoute.page === 'public-share' ? initialRoute.publicShareId : null
+  );
+  const [isUrlUploadModalOpen, setIsUrlUploadModalOpen] = useState(false);
   const [adminTab, setAdminTab] = useState<'overview' | 'metrics' | 'audit'>(initialRoute.adminTab);
 
   const pathRef = useRef<BreadcrumbItem[]>(path);
@@ -213,6 +219,7 @@ export default function App() {
       accountId: selectedAccountId,
       folderId: currentFolderId,
       tempRoomCode,
+      publicShareId,
       trash: isTrashView,
       settingsTab,
       adminTab,
@@ -254,6 +261,7 @@ export default function App() {
       mode: 'push' | 'replace' = 'push',
       breadcrumbPath?: BreadcrumbItem[]
     ) => {
+      if (publicShareId) return;
       const nextState = buildCurrentRouteState(overrides);
       const nextUrl = buildAppUrl(nextState);
       const currentUrl = `${window.location.pathname}${window.location.search}`;
@@ -543,14 +551,14 @@ export default function App() {
     return () => controller.abort();
   }, [previewFile?.id, selectedAccountId]);
 
-  // Keep /login and /register URLs in sync when unauthenticated (unless on public /drop)
+  // Keep /login and /register URLs in sync when unauthenticated (unless on public /drop or /s/:shareId)
   useEffect(() => {
-    if (isInitializing || isAuthenticated || isTempDropOpen) return;
+    if (isInitializing || isAuthenticated || isTempDropOpen || publicShareId) return;
     const expected = isRegisterMode ? '/register' : '/login';
     if (window.location.pathname !== expected) {
       window.history.replaceState(null, '', expected);
     }
-  }, [isAuthenticated, isInitializing, isRegisterMode, isTempDropOpen]);
+  }, [isAuthenticated, isInitializing, isRegisterMode, isTempDropOpen, publicShareId]);
 
   // ── Account selection: reset path & folder ────────────────────────────────
   const selectAccount = (id: string, openTrash = false) => {
@@ -2611,6 +2619,17 @@ export default function App() {
       </span>
     );
   };
+
+  // ── Standalone Public Folder Share (/s/:shareId, Zero Auth) ───────────────
+  if (publicShareId) {
+    return (
+      <PublicFolderShareView
+        shareId={publicShareId}
+        isDarkMode={isDarkMode}
+        onToggleDarkMode={() => setIsDarkMode(!isDarkMode)}
+      />
+    );
+  }
 
   // ── Loading Screen ─────────────────────────────────────────────────────────
   if (isInitializing || (isAuthenticated && !userProfile)) {
@@ -5051,6 +5070,17 @@ export default function App() {
                                 <FolderOpen size={16} className="text-[#F59E0B]" />
                                 <span>Upload folder</span>
                               </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setUploadMenuAnchor(null);
+                                  setIsUrlUploadModalOpen(true);
+                                }}
+                                className="w-full flex items-center gap-2.5 px-3 py-2.5 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"
+                              >
+                                <Globe size={16} className="text-emerald-500" />
+                                <span>Upload from URL</span>
+                              </button>
                             </div>
                           </>
                         )}
@@ -5821,6 +5851,20 @@ export default function App() {
                       <span>Upload files</span>
                       <span className="w-7 h-7 rounded-xl bg-[var(--primary)]/15 text-[var(--primary)] flex items-center justify-center shrink-0">
                         <UploadCloud size={16} />
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setUploadMenuAnchor(null);
+                        setIsUrlUploadModalOpen(true);
+                      }}
+                      className="flex items-center gap-2.5 pl-4 pr-3.5 h-11 rounded-2xl bg-[var(--sf)] border border-[var(--bd)] shadow-xl text-[13px] font-semibold text-[var(--tx)] active:scale-95 transition-transform whitespace-nowrap"
+                    >
+                      <span>Upload from URL</span>
+                      <span className="w-7 h-7 rounded-xl bg-emerald-500/15 text-emerald-500 flex items-center justify-center shrink-0">
+                        <Globe size={16} />
                       </span>
                     </button>
                   </motion.div>
@@ -6631,7 +6675,7 @@ export default function App() {
                         {contextMenu.file.type !== 'folder' && <button onClick={() => { openFileInspector(contextMenu.file); setContextMenu(null); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Info size={15} /> Details</button>}
                         <button onClick={() => { handleRename(contextMenu.file.id, contextMenu.file.name); setContextMenu(null); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Edit3 size={15} /> Rename</button>
                         {contextMenu.file.type !== 'folder' && <button onClick={() => { handleDownload(contextMenu.file.id); setContextMenu(null); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Download size={15} /> Download</button>}
-                        {contextMenu.file.type !== 'folder' && <button onClick={() => { handleShare(contextMenu.file); setContextMenu(null); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Share2 size={15} /> Share</button>}
+                        <button onClick={() => { handleShare(contextMenu.file); setContextMenu(null); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Share2 size={15} /> {contextMenu.file.type === 'folder' ? 'Share Folder' : 'Share'}</button>
                         <button onClick={() => { setSelectedFileIds(new Set([contextMenu.file.id])); setContextMenu(null); handleOpenMoveModal('move'); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Folder size={15} /> Move</button>
                         <button onClick={() => { setSelectedFileIds(new Set([contextMenu.file.id])); setContextMenu(null); handleOpenMoveModal('copy'); }} className="w-full flex items-center gap-3 px-3 py-2 rounded-xl text-xs font-bold text-[var(--tx)] hover:bg-[var(--bg)] transition-colors"><Copy size={15} /> Copy</button>
                         
@@ -7218,6 +7262,29 @@ export default function App() {
           getAuthHeaders={getAuthHeaders}
           onClose={() => { setShareTargetFile(null); syncUrl({ shareFileId: null }); }}
           onToast={showToast}
+        />
+
+        <UploadFromUrlModal
+          isOpen={isUrlUploadModalOpen}
+          accountId={selectedAccountId}
+          accountName={selectedAccount?.name || (isTgDrive ? 'TG Drive' : selectedAccount?.email || 'Drive')}
+          folderId={currentFolderId}
+          folderLabel={path.length > 1 ? path.slice(1).map((p) => p.name).join(' / ') : 'Root'}
+          getAuthHeaders={getAuthHeaders}
+          onClose={() => setIsUrlUploadModalOpen(false)}
+          onToast={showToast}
+          onCompleted={() => {
+            if (selectedAccountId) {
+              fetchFiles(selectedAccountId, currentFolderId, debouncedSearch, isTrashView);
+            }
+          }}
+          onOpenTransfers={() => {
+            setIsSettingsOpen(false);
+            setIsAdminPanelOpen(false);
+            setIsTempDropOpen(false);
+            setIsJobsDrawerOpen(true);
+            syncUrl({ page: 'jobs' });
+          }}
         />
       </main>
     </div>

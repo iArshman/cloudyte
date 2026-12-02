@@ -42,6 +42,8 @@ function formatJobTypeLabel(rawType: string | undefined, isMove?: boolean): stri
       return 'Create ZIP archive';
     case 'archive_unzip':
       return 'Extract ZIP archive';
+    case 'remote_url_upload':
+      return 'Upload from URL';
     default:
       return String(rawType || 'File transfer')
         .replace(/_/g, ' ')

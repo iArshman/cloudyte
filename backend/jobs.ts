@@ -59,6 +59,10 @@ import {
   executeArchiveUnzipJob,
 } from './archive.ts';
 
+import {
+  downloadPublicUrlToTempFile,
+} from './remote-fetch.ts';
+
 const TRASH_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 async function sweepExpiredTrash() {
   const database = db || await connectToMongo();
@@ -1478,6 +1482,119 @@ async function executeDriveTransfer(
   };
 }
 
+async function executeRemoteUrlUploadJob(
+  job: any,
+  database: any,
+  shouldCancel: () => Promise<boolean>
+) {
+  const p = job.payload || {};
+  const targetAccountId = String(p.targetAccountId || p.accountId || '');
+  const rawUrl = String(p.url || '').trim();
+  const explicitFileName = typeof p.fileName === 'string' && p.fileName.trim() ? p.fileName.trim() : undefined;
+  const targetFolderId = typeof p.targetFolderId === 'string' && p.targetFolderId !== 'root' ? p.targetFolderId : undefined;
+
+  if (!targetAccountId || !rawUrl) {
+    throw new Error('Missing target account or remote URL');
+  }
+
+  const authAcc = await resolveAuthorizedAccount(database, targetAccountId, p.userId, Boolean(p.isAdmin));
+  if (authAcc.accessDenied || !authAcc.account) {
+    throw new Error('Target drive account is not accessible');
+  }
+  const account = authAcc.account;
+
+  const updateJobProgress = async (fields: Record<string, any>) => {
+    await database.collection('jobs').updateOne(
+      { _id: job._id, status: 'running', leaseOwner: WORKER_ID },
+      {
+        $set: {
+          ...fields,
+          updatedAt: new Date(),
+          leaseUntil: new Date(Date.now() + JOB_LEASE_MS),
+        },
+      }
+    );
+  };
+
+  await updateJobProgress({ stage: 'downloading', progressPct: 2 });
+
+  let downloaded: Awaited<ReturnType<typeof downloadPublicUrlToTempFile>> | null = null;
+  try {
+    downloaded = await downloadPublicUrlToTempFile(rawUrl, explicitFileName, {
+      shouldCancel,
+      onProgress: (bytes, total, detectedName) => {
+        const dlPct = total > 0 ? Math.min(55, Math.max(3, Math.round((bytes / total) * 55))) : 25;
+        updateJobProgress({
+          stage: 'downloading',
+          progressPct: dlPct,
+          bytesProcessed: bytes,
+          totalBytes: total > 0 ? total : bytes,
+          'payload.displayName': detectedName,
+          'payload.fileName': detectedName,
+        }).catch(() => {});
+      },
+    });
+
+    if (await shouldCancel()) {
+      throw Object.assign(new Error('Upload from URL cancelled'), { code: 'JOB_CANCELLED' });
+    }
+
+    await updateJobProgress({
+      stage: 'uploading',
+      progressPct: 60,
+      bytesProcessed: downloaded.sizeBytes,
+      totalBytes: downloaded.sizeBytes,
+      'payload.displayName': downloaded.fileName,
+      'payload.fileName': downloaded.fileName,
+    });
+
+    const uploadRes: any = await uploadFileToProvider(
+      account,
+      String(account._id),
+      {
+        path: downloaded.tempPath,
+        originalname: downloaded.fileName,
+        mimetype: downloaded.mimeType,
+        size: downloaded.sizeBytes,
+      },
+      targetFolderId,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      p.userId ? String(p.userId) : undefined
+    );
+
+    const destId = uploadRes?.fileId || uploadRes?.id || uploadRes?._id || null;
+    invalidateDriveCache(String(account._id));
+    await updateJobProgress({
+      stage: 'finalizing',
+      progressPct: 99,
+      itemsProcessed: 1,
+      totalItems: 1,
+      bytesProcessed: downloaded.sizeBytes,
+      totalBytes: downloaded.sizeBytes,
+      destinationFileId: destId ? String(destId) : null,
+    });
+    recordAuditEvent('remote_url_uploaded', {
+      userId: p.userId ? String(p.userId) : null,
+      accountId: String(account._id),
+      fileName: downloaded.fileName,
+      sizeBytes: downloaded.sizeBytes,
+      sourceHost: (() => { try { return new URL(downloaded.finalUrl).hostname; } catch { return 'unknown'; } })(),
+    });
+    return {
+      destinationFileId: destId ? String(destId) : null,
+      fileName: downloaded.fileName,
+      sizeBytes: downloaded.sizeBytes,
+    };
+  } finally {
+    if (downloaded?.tempPath && fs.existsSync(downloaded.tempPath)) {
+      try { fs.unlinkSync(downloaded.tempPath); } catch { /* ignore */ }
+    }
+  }
+}
+
 export type QueueJobType =
   | 'cross_account_transfer'
   | 'drive_transfer'
@@ -1485,6 +1602,7 @@ export type QueueJobType =
   | 'archive_unzip'
   | 'batch_backup'
   | 'batch_restore'
+  | 'remote_url_upload'
   | 'trash_cleanup'
   | 'thumb_generation'
   | 'provider_sync';
@@ -1598,6 +1716,7 @@ const SUPPORTED_JOB_TYPES: QueueJobType[] = [
   'archive_unzip',
   'batch_backup',
   'batch_restore',
+  'remote_url_upload',
   'trash_cleanup',
   'thumb_generation',
   'provider_sync',
@@ -1674,6 +1793,10 @@ async function runJobWorker() {
       } else if (job.type === 'batch_backup' || job.type === 'batch_restore') {
         await providerLimit(`transfer:${p.sourceAccountId}:${p.targetAccountId}`, 1)(() =>
           executeBatchBackupOrRestore(job, db, shouldCancel)
+        );
+      } else if (job.type === 'remote_url_upload') {
+        await providerLimit(`upload:${p.targetAccountId || p.accountId}`, 2)(() =>
+          executeRemoteUrlUploadJob(job, db, shouldCancel)
         );
       } else if (job.type === 'trash_cleanup') {
         await sweepExpiredTrash();

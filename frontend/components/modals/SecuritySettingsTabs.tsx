@@ -854,13 +854,20 @@ curl -L -H "Authorization: Bearer <TOKEN>" -O -J "${originUrl}/api/download/<acc
                 <div className="min-w-0 space-y-1">
                   <div className="flex items-center gap-2 text-sm font-semibold text-slate-900 dark:text-white">
                     <span className="font-mono">/s/{s.shareId}</span>
+                    {s.itemName && (
+                      <span className="text-xs font-medium text-slate-500 dark:text-slate-400 truncate">
+                        · {s.itemName}
+                      </span>
+                    )}
                     {s.hasPin && (
-                      <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1">
+                      <span className="text-xs font-semibold text-amber-600 dark:text-amber-400 flex items-center gap-1 shrink-0">
                         <Lock size={12} /> PIN
                       </span>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                    <span>{s.shareType === 'folder' ? 'Folder' : 'File'}</span>
+                    <span aria-hidden="true">·</span>
                     <span>
                       Downloads: {s.downloadCount ?? 0}
                       {s.maxDownloads ? ` / ${s.maxDownloads}` : ''}
